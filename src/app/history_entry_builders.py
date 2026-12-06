@@ -5,7 +5,9 @@ from collections import defaultdict
 
 from django.apps import apps
 from django.conf import settings
+from django.db import models
 from django.utils import formats
+from django.utils.translation import gettext_noop, ngettext
 
 from app import helpers
 from app.history_cache_utils import (
@@ -14,8 +16,10 @@ from app.history_cache_utils import (
     _resolve_genres,
     _resolve_implied_genres,
     _resolve_music_genres,
+    history_deferred_item_fields,
 )
-from app.models import MediaTypes
+from app.models import Item, MediaTypes, Movie, MoviePlay
+from app.play_duration import tracked_video_play_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +66,11 @@ def _serialize_item(item):
         "original_title": getattr(item, "original_title", None),
         "localized_title": getattr(item, "localized_title", None),
     }
+    # Which library bucket the row belongs to (e.g. anime episodes grouped
+    # under TV), so consumers need no second lookup to route it (#1873).
+    library_media_type = getattr(item, "library_media_type", None)
+    if library_media_type:
+        data["library_media_type"] = library_media_type
     season_number = getattr(item, "season_number", None)
     if season_number is not None:
         data["season_number"] = season_number
@@ -77,7 +86,54 @@ def _serialize_item(item):
     provider_external_ids = getattr(item, "provider_external_ids", None)
     if provider_external_ids:
         data["provider_external_ids"] = dict(provider_external_ids)
+    item_state = getattr(item, "_state", None)
+    if item_state and (identity := item_state.fields_cache.get("floppy_identity")):
+        data.update(floppy_id=str(identity.pk), floppy_kind=identity.kind)
     return data
+
+
+def history_bound_items(rows):
+    """Batch-load display data for changed bindings within a History response."""
+    item_ids = {
+        row.history_effective_item_id
+        for row in rows
+        if row.history_effective_item_id is not None
+        and row.history_effective_item_id != row.item_id
+    }
+    return (
+        Item.objects.select_related("floppy_identity")
+        .defer(*history_deferred_item_fields(""))
+        .in_bulk(item_ids)
+    )
+
+
+def _apply_history_address(entry, record, stable_id, kind, bound_items):
+    effective_id = getattr(record, "history_effective_item_id", record.item_id)
+    if effective_id != record.item_id and (effective_id is not None or not stable_id):
+        target = (bound_items or {}).get(effective_id)
+        entry["tracking_item"] = entry["item"]
+        entry["item"] = _serialize_item(target)
+        entry["title"] = entry["display_title"] = (
+            target.title if target else gettext_noop("Unlinked watch")
+        )
+        entry["poster"] = (target.image if target else None) or settings.IMG_NONE
+        entry["genres"] = _resolve_genres(target) if target else []
+        entry["implied_genres"] = _resolve_implied_genres(target) if target else []
+        if kind == "episode":
+            season = target.season_number if target else None
+            number = target.episode_number if target else None
+            code = (
+                f"S{season:02d}E{number:02d}"
+                if season is not None and number is not None
+                else None
+            )
+            entry.update(
+                show=None, episode_label=code, episode_code=code,
+                season_number=season, episode_number=number,
+            )
+    if entry["item"] and stable_id:
+        entry["item"].update(floppy_id=str(stable_id), floppy_kind=kind)
+    return entry
 
 
 def _serialize_album(album):
@@ -103,6 +159,54 @@ def _attach_entry_score(entry, media):
     return entry
 
 
+def history_anime_rows(queryset, *, details=True):
+    """Distinguish individually addressed movie plays from flat anime progress."""
+    queryset = queryset.annotate(
+        history_is_movie_play=(
+            models.Q(source_event__isnull=False) | models.Q(addressed_identity__isnull=False)
+        ),
+    )
+    if not details:
+        return queryset
+    from app.services.identity_watches import effective_play_item
+
+    return queryset.select_related("item__floppy_identity").annotate(
+        history_effective_item_id=effective_play_item("item_id"),
+    )
+
+
+def build_anime_movie_entry(record, bound_items):
+    """Render one concrete movie watch, preserving its physical time and edit target."""
+    item = record.item
+    runtime = _resolve_runtime_minutes(item)
+    entry = {
+        "media_type": MediaTypes.ANIME.value,
+        "item": _serialize_item(item),
+        "poster": item.image or settings.IMG_NONE,
+        "title": item.title,
+        "display_title": item.title,
+        "status": record.status,
+        "episode_label": None,
+        "episode_code": None,
+        "played_at_local": _localize_datetime(record.end_date or record.start_date),
+        **_entry_dates(record),
+        "runtime_minutes": runtime,
+        "runtime_display": helpers.minutes_to_hhmm(runtime) if runtime else None,
+        "instance_id": record.pk,
+        "entry_key": f"anime-{record.pk}",
+        "record_type": "anime_movie_play",
+        "entry_source": record.entry_source,
+    }
+    _attach_entry_score(entry, record)
+    if genres := _resolve_genres(item):
+        entry["genres"] = genres
+    if implied_genres := _resolve_implied_genres(item):
+        entry["implied_genres"] = implied_genres
+    return _apply_history_address(
+        entry, record, record.addressed_identity_id, "movie", bound_items,
+    )
+
+
 def flat_anime_episode_watches(records):
     """Return ``{anime_id: [(episode_number, watched_at), ...]}`` for flat anime.
 
@@ -113,7 +217,10 @@ def flat_anime_episode_watches(records):
     a lowered progress drops the ones above it. An entry with no change log
     dates every episode on its end or start date.
     """
-    records = [record for record in records if (record.progress or 0) > 0]
+    records = [
+        record for record in records
+        if not getattr(record, "history_is_movie_play", False) and (record.progress or 0) > 0
+    ]
     if not records:
         return {}
     HistoricalAnime = apps.get_model("app", "HistoricalAnime")
@@ -259,7 +366,7 @@ def _get_episode_display_title(episode, episode_title_map=None):
     return ""
 
 
-def _build_episode_entry(episode, episode_title_map=None):
+def _build_episode_entry(episode, episode_title_map=None, bound_items=None):
     played_at_local = _localize_datetime(
         episode.end_date or episode.start_date or episode.created_at
     )
@@ -296,12 +403,10 @@ def _build_episode_entry(episode, episode_title_map=None):
         and episode_item.season_number is not None
         and episode_item.episode_number is not None
     ):
-        episode_label = (
-            f"{episode_item.season_number}x{episode_item.episode_number:02d}"
-        )
         episode_code = (
             f"S{episode_item.season_number:02d}E{episode_item.episode_number:02d}"
         )
+        episode_label = episode_code
 
     entry = {
         "media_type": MediaTypes.EPISODE.value,
@@ -334,12 +439,52 @@ def _build_episode_entry(episode, episode_title_map=None):
         entry["genres"] = genres
     if implied_genres:
         entry["implied_genres"] = implied_genres
-    return entry
+    return _apply_history_address(
+        entry, episode, getattr(episode, "history_floppy_id", None), "episode", bound_items,
+    )
 
 
-def _build_movie_entry(movie):
+def history_movie_rows(user, *, details=False):
+    """Yield one row per play, with a tracker fallback only when there are no children."""
+    rows = Movie.objects.filter(user=user).annotate(
+        history_play_id=models.F("plays__pk"),
+        history_end=models.Case(
+            models.When(plays__isnull=True, then="end_date"),
+            default="plays__end_date",
+        ),
+        history_start=models.Case(models.When(plays__isnull=True, then="start_date")),
+    )
+    if not details:
+        return rows
+    from app.history_cache_utils import history_deferred_item_fields
+    from app.services.identity_watches import include_episode_addresses
+
+    identity = include_episode_addresses(
+        MoviePlay.objects.filter(pk=models.OuterRef("history_play_id")),
+        fallback="movie__item_id",
+    )
+    return (
+        rows.select_related("item", "item__floppy_identity")
+        .defer(*history_deferred_item_fields("item"))
+        .annotate(
+            history_created=models.F("plays__created_at"),
+            history_source=models.F("plays__entry_source"),
+            history_floppy_id=models.Subquery(identity.values("history_floppy_id")[:1]),
+            history_effective_item_id=models.Case(
+                models.When(plays__isnull=True, then="item_id"),
+                default=models.Subquery(
+                    identity.values("history_effective_item_id")[:1]
+                ),
+            ),
+        )
+    )
+
+
+def _build_movie_entry(movie, bound_items=None):
     played_at_local = _localize_datetime(
-        movie.end_date or movie.start_date or movie.created_at
+        getattr(movie, "history_end", movie.end_date)
+        or getattr(movie, "history_start", movie.start_date)
+        or movie.created_at
     )
     if not played_at_local:
         return None
@@ -367,13 +512,27 @@ def _build_movie_entry(movie):
         "instance_id": movie.id,
         "entry_key": str(movie.id),
         "entry_source": movie.entry_source,
+        "record_type": "movie_tracker",
     }
+    if play_id := getattr(movie, "history_play_id", None):
+        entry.update(
+            record_type="movie_play",
+            tracker_id=movie.pk,
+            instance_id=play_id,
+            entry_key=f"movie-play-{play_id}",
+            created_at=movie.history_created,
+            end_date=movie.history_end,
+            start_date=None,
+            entry_source=movie.history_source,
+        )
     _attach_entry_score(entry, movie)
     if genres:
         entry["genres"] = genres
     if implied_genres:
         entry["implied_genres"] = implied_genres
-    return entry
+    return _apply_history_address(
+        entry, movie, getattr(movie, "history_floppy_id", None), "movie", bound_items,
+    )
 
 
 def _build_video_play_entry(play):
@@ -386,7 +545,8 @@ def _build_video_play_entry(play):
     played_at_local = _localize_datetime(play.end_date or video.created_at)
     if not played_at_local:
         return None
-    runtime_minutes = video.length_seconds // 60 if video.length_seconds else None
+    seconds = tracked_video_play_seconds(play)
+    runtime_minutes = seconds / 60 if seconds is not None else None
     return {
         "media_type": MediaTypes.VIDEO.value,
         "item": _serialize_item(video.item),
@@ -562,3 +722,111 @@ def _build_music_album_entries(
     if implied_genres:
         entry["implied_genres"] = implied_genres
     return entry
+
+
+def build_listening_session_entry(session):
+    """Build the history entry for one audiobook listening session."""
+    book = session.book
+    item = book.item
+    entry = {
+        "media_type": MediaTypes.BOOK.value,
+        "item": _serialize_item(item),
+        "poster": item.image or settings.IMG_NONE,
+        "title": item.title,
+        "display_title": item.title,
+        "status": book.status,
+        "episode_label": None,
+        "episode_code": None,
+        "played_at_local": _localize_datetime(session.started_at),
+        **_entry_dates(book),
+        "runtime_minutes": session.minutes,
+        "runtime_display": helpers.minutes_to_hhmm(session.minutes),
+        "instance_id": book.id,
+        "entry_key": f"book-session-{session.id}",
+    }
+    if session.position_minutes is not None:
+        entry["position_display"] = helpers.minutes_to_hhmm(session.position_minutes)
+        if item.runtime_minutes:
+            entry["position_total_display"] = helpers.minutes_to_hhmm(
+                item.runtime_minutes,
+            )
+    _attach_entry_score(entry, book)
+    return entry
+
+
+def build_book_page_entries(books, start=None, end=None, history_rows=None):
+    """Build one entry per day a page-based book's progress rose.
+
+    ``books`` are Book rows with ``item`` loaded. The first change-log row of a
+    book is its baseline (an import or a first save), so it dates nothing: a
+    book with a single row, or only a current page, yields no entries. A day
+    with several saves is one entry holding the pages gained and where reading
+    stopped. Audiobooks are skipped: their progress is minutes.
+
+    ``history_rows`` are those books' ``(id, progress, history_date)`` change
+    rows, in ``id, history_date, history_id`` order, when the caller has loaded
+    them for a whole span of days; otherwise they are read here.
+    """
+    books = {
+        book.id: book
+        for book in books
+        if book.item.format != "audiobook"
+    }
+    if not books:
+        return []
+    if history_rows is not None:
+        rows = history_rows
+    else:
+        HistoricalBook = apps.get_model("app", "HistoricalBook")
+        rows = (
+            HistoricalBook.objects.filter(id__in=books, history_type__in=("+", "~"))
+            .order_by("id", "history_date", "history_id")
+            .values_list("id", "progress", "history_date")
+        )
+    previous = {}
+    days = {}
+    for book_id, row_progress, history_date in rows:
+        progress = row_progress or 0
+        before = previous.get(book_id)
+        previous[book_id] = progress
+        if before is None or progress <= before:
+            continue
+        local = _localize_datetime(history_date)
+        if not local:
+            continue
+        day = days.setdefault((book_id, local.date()), {"pages": 0, "at": local})
+        day["pages"] += progress - before
+        day["position"] = progress
+        day["at"] = local
+
+    entries = []
+    for (book_id, _day), day in days.items():
+        if (start and day["at"] < start) or (end and day["at"] >= end):
+            continue
+        book = books[book_id]
+        item = book.item
+        pages = day["pages"]
+        entry = {
+            "media_type": MediaTypes.BOOK.value,
+            "item": _serialize_item(item),
+            "poster": item.image or settings.IMG_NONE,
+            "title": item.title,
+            "display_title": item.title,
+            "status": book.status,
+            "episode_label": None,
+            "episode_code": None,
+            "played_at_local": day["at"],
+            **_entry_dates(book),
+            "runtime_minutes": 0,
+            "runtime_display": ngettext("%(count)d page", "%(count)d pages", pages)
+            % {"count": pages},
+            "position_unit": "page",
+            "position_display": str(day["position"]),
+            "instance_id": book.id,
+            "entry_key": f"book-pages-{book.id}-{day['at'].date().isoformat()}",
+        }
+        if item.number_of_pages:
+            entry["position_total_display"] = str(item.number_of_pages)
+        _attach_entry_score(entry, book)
+        entries.append(entry)
+    return entries

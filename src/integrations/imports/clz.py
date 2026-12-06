@@ -32,6 +32,7 @@ from app.helpers import MODEL_MAP
 from app.models import (
     CollectionEntry,
     CollectionEntrySource,
+    FloppyIdentity,
     Item,
     ItemTag,
     MediaTypes,
@@ -361,6 +362,24 @@ def _native_record(flat):
     return record
 
 
+def _take_udfs(record, udf_names):
+    """Remove a record's ``<udfs>`` and return its values by field name.
+
+    CLZ stores a user-defined field's value under the field's uuid and its
+    name once, in ``udfdefinitions``. Flattening would merge every value into
+    one list and lose which field each belongs to.
+    """
+    values = {}
+    for udfs in record.findall("udfs"):
+        for udf in udfs:
+            name = udf_names.get(udf.get("uuid"))
+            value = (udf.findtext("value") or "").strip()
+            if name and value:
+                values[name] = value
+        record.remove(udfs)
+    return values
+
+
 def _is_record(native, stack):
     """Return whether the element that just closed is an export record."""
     if native:
@@ -381,6 +400,7 @@ def parse_xml(file, sink=None):
     columns = []
     seen = set()
     count = 0
+    udf_names = {}
     try:
         stack = []
         native = False
@@ -390,12 +410,20 @@ def parse_xml(file, sink=None):
                 if len(stack) == 1:
                     native = element.tag.lower() == NATIVE_ROOT
                 continue
+            if native and element.tag.lower() == "udfdefinitions":
+                for definition in element:
+                    uuid = definition.get("uuid")
+                    if uuid and definition.get("name"):
+                        udf_names[uuid] = definition.get("name")
             if _is_record(native, stack):
                 if len(element):
+                    udfs = _take_udfs(element, udf_names) if native else {}
                     record = {}
                     _flatten_element(element, "", record)
                     if native:
                         record = _native_record(record)
+                        for name, value in udfs.items():
+                            record.setdefault(name, value)
                     if sink is None:
                         records.append(record)
                     else:
@@ -428,7 +456,7 @@ def _text(value):
     return str(value).strip()
 
 
-def _parse_date(text):
+def _parse_clz_date(text):
     """Return a timezone-aware datetime for a CLZ date, or None."""
     candidate = _text(text).split("T")[0]
     if not candidate:
@@ -762,7 +790,7 @@ class CLZImporter:
             {column: record.get(column) for column in self._custom_columns},
             item.media_type,
         )
-        collected_at = _parse_date(self._get(record, "purchase date"))
+        collected_at = _parse_clz_date(self._get(record, "purchase date"))
         record_id, derived = self._record_identity(record)
         if self._get(record, "clz native"):
             # A re-export reorders records, so a position would orphan every
@@ -1259,8 +1287,16 @@ def _delete_if_unused(item):
     """
     if item.source != Sources.MANUAL.value:
         return
+    if FloppyIdentity.objects.select_for_update().filter(item=item).values_list(
+        "has_relationships", flat=True
+    ).first():
+        return
+    item = Item.objects.select_for_update().filter(pk=item.pk).first()
+    if item is None:
+        return
     for relation in item._meta.related_objects:
-        manager = relation.related_model._base_manager
-        if manager.filter(**{relation.field.name: item}).exists():
+        if relation.related_model is FloppyIdentity:
+            continue
+        if relation.related_model._base_manager.filter(**{relation.field.name: item}).exists():
             return
     item.delete()

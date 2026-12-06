@@ -10,6 +10,7 @@ from io import TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
+from billiard.exceptions import SoftTimeLimitExceeded
 from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
@@ -49,8 +50,19 @@ UNSUPPORTED_TYPES = {
 
 def importer(file, user, mode):
     """Import media from IMDB CSV file."""
+    # Every row is resolved through TMDB, so an unconfigured provider would
+    # otherwise skip the whole file and still report a completed import.
+    if not app.providers.tmdb.enabled(user):
+        msg = (
+            "TMDB is not configured. Add your TMDB API key in Settings → "
+            "Metadata providers before importing IMDB data."
+        )
+        raise MediaImportError(msg)
     imdb_importer = IMDBImporter(file, user, mode)
-    return imdb_importer.import_data()
+    try:
+        return imdb_importer.import_data()
+    except ProviderAPIError as error:
+        raise MediaImportError(str(error)) from error
 
 
 class IMDBImporter:
@@ -91,6 +103,18 @@ class IMDBImporter:
                     for row in DictReader(wrapper):
                         try:
                             data = self._process_first_pass(row)
+                        except (ProviderAPIError, MediaImportError):
+                            raise
+                        except SoftTimeLimitExceeded:
+                            logger.warning(
+                                "IMDB import for %s hit the time limit during first pass",
+                                self.user.username,
+                            )
+                            self.warnings.append(
+                                "Import stopped partway through because it was taking too "
+                                "long. Run the import again to pick up the remaining entries.",
+                            )
+                            break
                         except Exception as error:
                             msg = f"Error processing entry: {row}"
                             raise MediaImportUnexpectedError(msg) from error
@@ -125,6 +149,18 @@ class IMDBImporter:
                         row = json.loads(raw)
                         try:
                             self._process_second_pass(row, json.loads(data))
+                        except SoftTimeLimitExceeded:
+                            logger.warning(
+                                "IMDB import for %s hit the time limit at entry %s/%s",
+                                self.user.username,
+                                index,
+                                total,
+                            )
+                            self.warnings.append(
+                                "Import stopped partway through because it was taking too "
+                                "long. Run the import again to pick up the remaining entries.",
+                            )
+                            break
                         except Exception as error:
                             msg = f"Error processing entry: {row}"
                             raise MediaImportUnexpectedError(msg) from error
@@ -298,11 +334,9 @@ class IMDBImporter:
 
     def _lookup_in_tmdb(self, imdb_id, title_type):
         """Look up media in TMDB using IMDB ID."""
-        try:
-            response = app.providers.tmdb.find(imdb_id, "imdb_id")
-        except ProviderAPIError as e:
-            logger.warning("Error looking up IMDB ID %s in TMDB: %s", imdb_id, e)
-            return None
+        # A provider failure is not the same as "no match": continuing would
+        # skip every remaining row and report a successful, empty import.
+        response = app.providers.tmdb.find(imdb_id, "imdb_id")
 
         media_type = IMDB_TYPE_MAPPING.get(title_type, "")
 

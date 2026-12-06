@@ -6,13 +6,17 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.core import signing
 from django.core.cache import cache
-from django.db.models import Max, Min
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db.models import Max, Min, Q
 from django.db.utils import OperationalError
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
+from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext
 from django.views.decorators.http import (
@@ -25,10 +29,16 @@ from app import (
     custom_metadata,
     helpers,
     history_cache,
+    image_cache,
+    local_covers,
     metadata_utils,
 )
 from app.cover_views import user_has_item
-from app.db_retry import is_retryable_error, run_retryable_db_operation
+from app.db_retry import (
+    is_contention_error,
+    is_retryable_error,
+    run_retryable_db_operation,
+)
 from app.log_safety import exception_summary, safe_url
 from app.models import (
     Anime,
@@ -47,10 +57,20 @@ from app.services import (
     library_migration,
     metadata_resolution,
 )
+from app.services.floppy_identity import PUBLIC_DETAIL_SOURCES, identity_for_item
+from app.services.metadata_fallback import stored_detail_children
+from app.services.metadata_observations import capture_provider_observations
 from app.services.metadata_sync import (
     _save_provider_metadata_status as _save_provider_metadata_status,  # noqa: PLC0414 -- compatibility export for existing view callers
 )
-from app.services.metadata_sync import enrich_synced_item, sync_podcast_show_from_rss
+from app.services.metadata_sync import (
+    catalog_sync_payload,
+    enrich_synced_item,
+    refresh_synced_episodes,
+    season_sync_episode_items,
+    sync_podcast_show_from_rss,
+)
+from app.templatetags.app_tags import media_url
 from integrations import anime_mapping
 
 logger = logging.getLogger(__name__)
@@ -105,24 +125,7 @@ def update_metadata_provider_preference(request, source, media_type, media_id):
             request, gettext("That metadata provider is not available for this title.")
         )
     else:
-        if (
-            provider == Sources.MANUAL.value
-            and custom_metadata.supports_custom_provider(media_type)
-        ):
-            current_display_metadata = _resolve_current_display_metadata_payload(
-                user=request.user,
-                item=item,
-                media_type=media_type,
-                media_id=media_id,
-                source=source,
-            )
-            custom_metadata.snapshot_custom_metadata(item, current_display_metadata)
-
-        MetadataProviderPreference.objects.update_or_create(
-            user=request.user,
-            item=item,
-            defaults={"provider": provider},
-        )
+        custom_metadata.set_provider_preference(request.user, item, media_type, provider)
         messages.success(request, gettext("Metadata provider updated."))
 
     if return_url and url_has_allowed_host_and_scheme(
@@ -212,6 +215,10 @@ def search_remap_candidates(request, source, media_type, media_id):
         )
         results = (response or {}).get("results") or []
 
+    return_url = helpers.normalize_navigation_url(request.GET.get("return_url"))
+    provider_label = (
+        metadata_resolution.metadata_provider_label(provider) if provider else ""
+    )
     return render(
         request,
         "app/components/remap_search_results.html",
@@ -221,11 +228,89 @@ def search_remap_candidates(request, source, media_type, media_id):
             "source": source,
             "media_type": media_type,
             "media_id": media_id,
-            "return_url": helpers.normalize_navigation_url(
-                request.GET.get("return_url")
-            ),
+            "return_url": return_url,
+            "remap_results_props": {
+                "labels": {
+                    "useMatch": gettext("Use this match"),
+                    "noMatches": gettext("No matches found. Try a different search."),
+                },
+                "model": {
+                    "variant": "remap",
+                    "provider": provider,
+                    "providerLabel": provider_label,
+                    "query": query,
+                    "results": [
+                        {
+                            "id": str(result.get("media_id", "")),
+                            "title": str(result.get("title", "")),
+                            "image": image_cache.rewrite_image_url(
+                                result.get("image") or "",
+                            ),
+                            "meta": provider_label,
+                        }
+                        for result in results
+                    ],
+                    "returnUrl": return_url,
+                },
+                "csrf": get_token(request),
+                "actions": {
+                    "choose": reverse(
+                        "remap_metadata_provider",
+                        kwargs={
+                            "source": source,
+                            "media_type": media_type,
+                            "media_id": media_id,
+                        },
+                    ),
+                },
+            },
         },
     )
+
+
+def _library_move_results_props(
+    request, item, results=None, query="", error="", move_context=None, return_url="",
+):
+    """Localized props for the shared library-move result choices."""
+    move_context = move_context or {}
+    labels = {
+        "moveIntro": gettext(
+            "Confirm the exact title before moving your tracking identity."
+        ),
+        "moveTo": gettext("Move"),
+        "moving": gettext("Moving..."),
+        "noMatches": gettext("No matching titles found."),
+    }
+    target_source = move_context.get("target_source", "")
+    target_source_label = move_context.get("target_source_label", "")
+    return {
+        "labels": labels,
+        "model": {
+            "variant": "libraryMove",
+            "query": query,
+            "error": error,
+            "results": [
+                {
+                    "id": str(result.get("media_id", "")),
+                    "title": str(result.get("title", "")),
+                    "image": image_cache.rewrite_image_url(result.get("image") or ""),
+                    "meta": " · ".join(
+                        part for part in (
+                            target_source_label,
+                            str(result.get("year") or ""),
+                        ) if part
+                    ),
+                }
+                for result in (results or [])
+            ],
+            "target": "#library-move-results",
+            "targetSource": target_source,
+            "targetMediaType": move_context.get("target_media_type", ""),
+            "returnUrl": return_url,
+        },
+        "csrf": get_token(request),
+        "actions": {"choose": reverse("move_library_item", kwargs={"item_id": item.id})},
+    }
 
 
 @login_required
@@ -257,6 +342,7 @@ def search_library_move_candidates(request, item_id):
                 exc_info=True,
             )
 
+    return_url = helpers.normalize_navigation_url(request.GET.get("return_url"))
     return render(
         request,
         "app/components/library_move_results.html",
@@ -264,10 +350,12 @@ def search_library_move_candidates(request, item_id):
             "results": results,
             "item_id": item.id,
             "query": query,
-            "return_url": helpers.normalize_navigation_url(
-                request.GET.get("return_url"),
-            ),
+            "return_url": return_url,
             **(move_context or {}),
+            "library_move_results_props": _library_move_results_props(
+                request, item, results=results, query=query,
+                move_context=move_context, return_url=return_url,
+            ),
         },
     )
 
@@ -305,6 +393,14 @@ def move_library_item(request, item_id):
                         "The database is busy with another operation. "
                         "Nothing was changed; please try Move again."
                     ),
+                    "library_move_results_props": _library_move_results_props(
+                        request,
+                        item,
+                        error=(
+                            "The database is busy with another operation. "
+                            "Nothing was changed; please try Move again."
+                        ),
+                    ),
                 },
             )
         raise
@@ -313,7 +409,12 @@ def move_library_item(request, item_id):
             return render(
                 request,
                 "app/components/library_move_results.html",
-                {"error": str(error)},
+                {
+                    "error": str(error),
+                    "library_move_results_props": _library_move_results_props(
+                        request, item, error=str(error),
+                    ),
+                },
             )
         messages.error(request, str(error))
         if return_url and url_has_allowed_host_and_scheme(
@@ -353,28 +454,89 @@ def move_library_item(request, item_id):
     return redirect(destination_url)
 
 
+def _tv_provider_switch_props(request, item, source_label, switch=None, error=None, revision=""):
+    """Localized props for the shared provider-move confirmation."""
+    labels = {
+        "moveTracking": gettext("Move tracking"),
+        "confirmation": gettext("Confirm the move"),
+        "matchedOn": gettext("Matched on"),
+        "trackedSeasons": gettext("Tracked seasons"),
+        "watchedEpisodes": gettext("Watched episodes"),
+        "missing": gettext("Reason:"),
+        "cancel": gettext("Cancel"),
+        "back": gettext("Back"),
+    }
+    back_url = media_url(item)
+    model = {
+        "itemTitle": item.title,
+        "error": error or "",
+        "switchRevision": revision,
+        "backUrl": back_url,
+        "cancelUrl": back_url,
+    }
+    if switch is not None:
+        model.update({
+            "sourceLabel": source_label,
+            "targetLabel": switch.target_label,
+            "targetTitle": switch.target_title,
+            "seasons": switch.seasons,
+            "episodes": switch.episodes,
+            "missing": switch.missing,
+            "missingTitle": gettext("This show cannot be moved yet."),
+            "moveLabel": gettext("Move to %(target)s") % {"target": switch.target_label},
+            "copy": gettext(
+                "This show is tracked on %(source)s. Moving it keeps your status, ratings, "
+                "notes and every watched episode, and only changes which provider "
+                "(%(target)s) supplies its seasons and episodes."
+            ) % {"source": source_label, "target": switch.target_label},
+        })
+    return {
+        "labels": labels,
+        "model": model,
+        "csrf": get_token(request),
+        "actions": {"move": request.path},
+    }
+
+
 @login_required
 @require_http_methods(["GET", "POST"])
 def switch_tv_provider(request, item_id):
     """Preview, then apply, moving one tracked show between TMDB and TVDB."""
-    item = get_object_or_404(Item, id=item_id)
+    item = get_object_or_404(Item.objects.select_related("floppy_identity"), id=item_id)
     try:
         switch = library_migration.preview_tv_provider_switch(request.user, item)
     except library_migration.LibraryMigrationError as error:
         return render(
             request,
             "app/tv_provider_switch.html",
-            {"item": item, "error": str(error)},
+            {
+                "item": item,
+                "error": str(error),
+                "tv_provider_switch_props": _tv_provider_switch_props(
+                    request, item, "", error=str(error),
+                ),
+            },
         )
 
-    if request.method == "POST" and switch.plan is not None:
+    revision = ""
+    if switch.plan is not None:
+        revision = signing.Signer(salt="app.tv_provider_switch").signature(
+            f"{request.user.pk}:{item.pk}:{switch.target_source}:"
+            f"{switch.target_media_id}:{switch.decision.revision}"
+        )
+    submitted = request.method == "POST" and switch.plan is not None
+    if submitted and not constant_time_compare(request.POST.get("switch_revision", ""), revision):
+        messages.error(request, gettext("The match or your library changed. Review the move again."))
+    elif submitted:
         try:
             target_item = run_retryable_db_operation(
-                lambda: library_migration.switch_tv_provider(request.user, item),
+                lambda: library_migration.switch_tv_provider(
+                    request.user, item, prepared=switch,
+                ),
                 operation_name="TV provider switch",
             ).value
         except OperationalError as error:
-            if not is_retryable_error(error):
+            if not (is_contention_error(error) or is_retryable_error(error)):
                 raise
             messages.error(
                 request,
@@ -391,21 +553,20 @@ def switch_tv_provider(request, item_id):
                 gettext("Moved tracking to %(value_1)s.")
                 % {"value_1": switch.target_label},
             )
-            return redirect(
-                "media_details",
-                source=target_item.source,
-                media_type=MediaTypes.TV.value,
-                media_id=target_item.media_id,
-                title=target_item.get_display_title(request.user) or "item",
-            )
+            identity_for_item(target_item)
+            return redirect(media_url(target_item))
 
+    source_label = metadata_resolution.metadata_provider_label(item.source)
     return render(
         request,
         "app/tv_provider_switch.html",
         {
             "item": item,
             "switch": switch,
-            "source_label": metadata_resolution.metadata_provider_label(item.source),
+            "source_label": source_label,
+            "tv_provider_switch_props": _tv_provider_switch_props(
+                request, item, source_label, switch=switch, revision=revision,
+            ),
         },
     )
 
@@ -488,6 +649,14 @@ def list_hardcover_editions(request, media_id):
                 for field in ("title", "language", "format", "publisher")
             ).lower()
         ]
+    if request.GET.get("format") == "json":
+        return JsonResponse({
+            "pickerType": "hardcover",
+            "results": [
+                {**edition, "image": image_cache.rewrite_image_url(edition.get("image"))}
+                for edition in editions
+            ],
+        })
     return render(
         request,
         "app/components/hardcover_edition_results.html",
@@ -619,15 +788,20 @@ def update_manual_item_metadata(request, item_id):
         request.POST,
         item=item,
         prefix="metadata",
+        partial=True,
     )
     if form.is_valid():
-        update_fields = form.save()
-        if update_fields:
-            messages.success(request, gettext("Custom metadata updated."))
+        try:
+            changed = custom_metadata.save_metadata_form_for_viewer(form, request.user)
+        except ValidationError as error:
+            messages.error(request, " ".join(error.messages))
+        except PermissionDenied:
+            messages.error(request, gettext("You can only update metadata for items in your library."))
         else:
-            messages.success(
-                request, gettext("Custom metadata already matches this item.")
-            )
+            if changed:
+                messages.success(request, gettext("Custom metadata updated."))
+            else:
+                messages.success(request, gettext("Custom metadata already matches this item."))
     else:
         logger.error(form.errors.as_json())
         helpers.form_error_messages(form, request)
@@ -755,27 +929,45 @@ def _build_missing_season_metadata(
     *,
     season_item=None,
     show_item=None,
+    addressed_episode=None,
 ):
     """Build minimal season metadata from local items when provider data is missing."""
     tv_metadata = tv_metadata or {}
     episodes_by_number = defaultdict(list)
     episode_item_by_number = {}
+    anchor = season_item or addressed_episode
+    anime = anchor is not None and anchor.library_media_type == MediaTypes.ANIME.value
 
     for episode in episodes_in_db:
         item = getattr(episode, "item", None)
         episode_number = getattr(item, "episode_number", None)
         if episode_number is None:
             continue
+        if anchor is not None and (
+            item.source != source
+            or item.media_id != str(media_id)
+            or item.episode_order_id != anchor.episode_order_id
+            or (item.library_media_type == MediaTypes.ANIME.value) != anime
+        ):
+            continue
         episodes_by_number[episode_number].append(episode)
         if item is not None:
             episode_item_by_number.setdefault(episode_number, item)
 
-    for episode_item in Item.objects.filter(
-        media_id=media_id,
-        source=source,
-        media_type=MediaTypes.EPISODE.value,
-        season_number=season_number,
-    ).order_by("episode_number", "id"):
+    if season_item is not None and season_item.source in PUBLIC_DETAIL_SOURCES:
+        candidate_items = stored_detail_children(season_item)
+    else:
+        candidate_items = Item.objects.filter(
+            media_id=media_id,
+            source=source,
+            media_type=MediaTypes.EPISODE.value,
+            season_number=season_number,
+        ).order_by("episode_number", "id")
+        if anchor is not None:
+            candidate_items = candidate_items.filter(episode_order_id=anchor.episode_order_id)
+            anime_scope = {"library_media_type": MediaTypes.ANIME.value}
+            candidate_items = candidate_items.filter(**anime_scope) if anime else candidate_items.exclude(**anime_scope)
+    for episode_item in candidate_items.defer("watch_providers"):
         if episode_item.episode_number is None:
             continue
         episode_item_by_number.setdefault(episode_item.episode_number, episode_item)
@@ -887,20 +1079,19 @@ def _build_missing_season_metadata(
     }
 
 
-def _get_local_show_item(media_id, source):
-    """Return the locally stored show item for a season route, if available."""
-    show_item = Item.objects.filter(
-        media_id=media_id,
-        source=source,
-        media_type=MediaTypes.TV.value,
-    ).first()
-    if show_item is not None:
-        return show_item
-    return Item.objects.filter(
-        media_id=media_id,
-        source=source,
-        media_type=MediaTypes.ANIME.value,
-    ).first()
+def _get_local_show_item(media_id, source, *, parent_media_type=None):
+    shows = Item.objects.filter(
+        media_id=media_id, source=source,
+    ).select_related("floppy_identity")
+    if parent_media_type == MediaTypes.ANIME.value:
+        return shows.filter(
+            Q(media_type=MediaTypes.ANIME.value)
+            | Q(media_type=MediaTypes.TV.value, library_media_type=MediaTypes.ANIME.value)
+        ).first()
+    tv_shows = shows.filter(media_type=MediaTypes.TV.value)
+    if parent_media_type == MediaTypes.TV.value:
+        return tv_shows.filter(library_media_type=MediaTypes.TV.value).first()
+    return tv_shows.first() or shows.filter(media_type=MediaTypes.ANIME.value).first()
 
 
 def _build_local_related_seasons(media_id, source, show_title, show_image):
@@ -1560,6 +1751,7 @@ def _build_flat_anime_episode_preview(
 
 
 @require_POST
+@capture_provider_observations()
 def sync_metadata(request, source, media_type, media_id, season_number=None):
     """Refresh the metadata for a media item."""
 
@@ -1671,12 +1863,9 @@ def sync_metadata(request, source, media_type, media_id, season_number=None):
         logger.debug("%s - Old cache deleted: %s", cache_key, deleted)
 
         try:
-            metadata = services.get_media_metadata(
-                media_type,
-                media_id,
-                source,
-                [season_number],
-                language=language,
+            metadata = catalog_sync_payload(
+                media_type, media_id, source, [season_number],
+                item=item, user=request.user, language=language,
             )
         except (requests.exceptions.RequestException, services.ProviderAPIError) as exc:
             _restore_cached_metadata(cache_key, cached_metadata, ttl)
@@ -1730,6 +1919,7 @@ def sync_metadata(request, source, media_type, media_id, season_number=None):
                 **item_fields,
             )
         else:
+            item_fields["image"] = local_covers.provider_image_update(item_fields["image"])
             Item.objects.filter(pk=item.pk).update(**item_fields)
             item.refresh_from_db()
 
@@ -1770,12 +1960,7 @@ def sync_metadata(request, source, media_type, media_id, season_number=None):
             # Create a dictionary of existing episodes keyed by episode number
             existing_episodes = {
                 ep.episode_number: ep
-                for ep in Item.objects.filter(
-                    source=source,
-                    media_type=MediaTypes.EPISODE.value,
-                    media_id=media_id,
-                    season_number=season_number,
-                )
+                for ep in season_sync_episode_items(item)
             }
 
             episodes_to_update = []
@@ -1800,7 +1985,7 @@ def sync_metadata(request, source, media_type, media_id, season_number=None):
                             episode_item_ids_with_title_changes.add(episode_item.pk)
                         for field, value in episode_title_fields.items():
                             setattr(episode_item, field, value)
-                    episode_item.image = episode_data["image"]
+                    episode_item.image = local_covers.provider_image_update(episode_data["image"])
 
                     # Extract and update release_datetime from TMDB air_date
                     air_date = episode_data.get("air_date")
@@ -1869,6 +2054,7 @@ def sync_metadata(request, source, media_type, media_id, season_number=None):
                     updated_count,
                     title,
                 )
+                refresh_synced_episodes(episodes_to_update, request.user)
 
             if episode_item_ids_with_title_changes:
                 history_user_ids = (

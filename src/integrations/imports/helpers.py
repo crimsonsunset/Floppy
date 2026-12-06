@@ -15,8 +15,9 @@ from django.conf import settings
 from django.contrib import messages
 from django.utils import timezone
 from django_celery_beat.models import CrontabSchedule, PeriodicTask
-from requests import RequestException
-from simple_history.utils import bulk_create_with_history
+from requests import ConnectionError as RequestsConnectionError
+from requests import RequestException, Timeout
+from simple_history.utils import bulk_create_with_history, bulk_update_with_history
 
 import app
 from app import providers
@@ -24,6 +25,8 @@ from app.db_retry import run_retryable_db_operation
 from app.history_cache_utils import history_deferred_item_fields
 from app.models import Episode, MediaTypes, Sources, Status
 from app.models.tv import _UNSET_END_DATE
+from app.public_errors import PublicMessageError
+from app.services import podcast_plays
 from app.services.completion import normalize_completed_entries
 from app.services.watch_state import (
     PROJECTED_MEDIA_TYPES,
@@ -34,6 +37,22 @@ from integrations import import_progress
 from integrations.models import ImportRun
 
 logger = logging.getLogger(__name__)
+
+# "Watchlist only" and "Collection only" are single-purpose modes. A source with
+# no stages of its own runs as "new" and, for the watchlist, keeps only its
+# planned entries (see ``bulk_create_media``).
+SINGLE_PURPOSE_MODES = frozenset({"watchlist", "update_collection"})
+watchlist_only = ContextVar("import_watchlist_only", default=False)
+
+
+@contextmanager
+def watchlist_only_scope(enabled):
+    """Keep only planned entries in ``bulk_create_media`` while ``enabled``."""
+    token = watchlist_only.set(enabled)
+    try:
+        yield
+    finally:
+        watchlist_only.reset(token)
 
 
 # Rows an import wrote with bulk_create, which sends no post_save signal. Set by
@@ -122,7 +141,16 @@ def publish_bulk_rows(user_id, rows):
     return True
 
 
-class MediaImportError(Exception):
+# The Trakt export stage loop always runs in full; only New vs Overwrite changes
+# behaviour. Selective modes (watchlist, update_collection) would silently
+# import everything, so they are refused (#1873).
+TRAKT_EXPORT_MODES = ("new", "overwrite")
+TRAKT_EXPORT_UNSUPPORTED_MODE_MESSAGE = (
+    "The Trakt data export import supports only the 'new' and 'overwrite' modes."
+)
+
+
+class MediaImportError(PublicMessageError):
     """Custom exception for import errors."""
 
 
@@ -132,6 +160,57 @@ class ConnectionAuthError(MediaImportError):
     The one import failure that marks an account ``connection_broken``; see
     ``integrations.connection_health``.
     """
+
+
+# Library syncs of a server the user runs: (connect, read) seconds. A busy or
+# still-starting server can take a minute to answer a large library (#1592).
+SELF_HOSTED_SYNC_TIMEOUT = (10, 60)
+# Connect forms and page panels, where a person is waiting for the answer.
+SELF_HOSTED_CHECK_TIMEOUT = 20
+# What a proxy or a server that is still starting answers with.
+UNREACHABLE_STATUS_CODES = frozenset({502, 503, 504})
+
+
+class ConnectionUnreachableError(MediaImportError):
+    """The server did not answer; the same request may work later."""
+
+
+def request_failure_class(error):
+    """Return the import error class for a failed ``requests`` call."""
+    if isinstance(error, (Timeout, RequestsConnectionError)):
+        return ConnectionUnreachableError
+    return MediaImportError
+
+
+def status_failure_class(status_code):
+    """Return the import error class for an HTTP error status."""
+    if status_code in UNREACHABLE_STATUS_CODES:
+        return ConnectionUnreachableError
+    return MediaImportError
+
+
+class UnreachableLimit:
+    """Stop a per-title loop once the server has stopped answering.
+
+    Without this, a hung server costs one full timeout for every title in the
+    library (#1592). Only failures in a row count.
+    """
+
+    LIMIT = 3
+
+    def __init__(self):
+        """Start with no failures."""
+        self.failures = 0
+
+    def succeeded(self):
+        """Forget earlier failures."""
+        self.failures = 0
+
+    def failed(self, error):
+        """Raise once ``LIMIT`` requests in a row went unanswered."""
+        self.failures += 1
+        if self.failures >= self.LIMIT:
+            raise error
 
 
 class MediaImportUnexpectedError(Exception):
@@ -437,6 +516,8 @@ def update_episode_references(episodes, user):
 
     # Update references
     for episode in episodes:
+        if episode.portable_play_id and episode.related_season_id:
+            continue
         season_key = (
             episode.item.media_id,
             episode.item.season_number,
@@ -530,9 +611,9 @@ def _backfill_completed_season_episodes(seasons, *, prepare_only=False):
     Bulk imports persist Season instances via bulk_create, which bypasses
     Season.save() and the episode-completion fan-out it normally performs
     (see Season.save() in app/models/tv.py). A season imported directly as
-    Completed with no per-episode history (e.g. a rating-only import) would
-    otherwise end up with zero Episode rows, making it invisible to
-    exports/statistics that key off episode data.
+    Completed with no per-episode history (e.g. a season watched at title
+    level) would otherwise end up with zero Episode rows, making it invisible
+    to exports/statistics that key off episode data.
 
     Returns warning messages for seasons that could not be backfilled, so
     the importer can surface them to the user instead of only logging.
@@ -774,7 +855,7 @@ def prepare_bulk_media(bulk_media_list, user, *, exclude_tv_ids=(), exclude_seas
     planned_seasons = {}
     for episode in bulk_media_list.get(MediaTypes.EPISODE.value, []):
         item = episode.item
-        if not active_shows or item.episode_order_id:
+        if not active_shows or item.episode_order_id or episode.portable_play_id:
             ordered_episodes.append(episode)
             continue
         targets = resolve_incoming(
@@ -872,6 +953,16 @@ def bulk_create_media(bulk_media_list, user, *, backfill_completed=True, prepare
     episode backfill failed, for callers that want to surface them.
     """
     warnings = []
+    if watchlist_only.get():
+        # Watchlist only keeps what the source plans to watch: no history rows
+        # and nothing already in progress, finished, dropped or paused.
+        for media_type, rows in list(bulk_media_list.items()):
+            bulk_media_list[media_type] = [
+                row
+                for row in rows
+                if getattr(row, "status", None) == Status.PLANNING.value
+                and media_type not in (MediaTypes.SEASON.value, MediaTypes.EPISODE.value)
+            ]
     projected_item_ids = set()
     if not prepared:
         prepare_bulk_media(bulk_media_list, user)
@@ -982,6 +1073,8 @@ def bulk_create_media(bulk_media_list, user, *, backfill_completed=True, prepare
             )
 
         created_media = retry_on_lock(create_media)
+        if media_type == MediaTypes.PODCAST.value:
+            podcast_plays.create_plays_for_trackers(created_media)
         note_bulk_rows(created_media)
         if normalize:
             normalize_completed_entries(created_media)
@@ -1004,6 +1097,38 @@ def bulk_create_media(bulk_media_list, user, *, backfill_completed=True, prepare
     project_imported_watch_state(user, projected_item_ids)
     _warm_imported_game_artwork(bulk_media_list)
     return warnings
+
+
+def bulk_update_media(rows, model, fields, user, change_reason="Import"):
+    """Write field changes to tracked rows an importer already holds, with history.
+
+    ``rows`` are persisted instances whose ``fields`` the caller has already
+    changed. Like ``bulk_create_media`` this sends no save signal: nothing is
+    pushed back to the service, no provider is asked for a length, and the
+    import task publishes the History and Statistics days from the rows noted
+    here. Each row's ``_history_date`` sets when its history entry is dated.
+    """
+    if not rows:
+        return
+    now = timezone.now()
+    for row in rows:
+        row.updated_at = now
+    update_fields = [*dict.fromkeys([*fields, "updated_at"])]
+
+    def update():
+        return bulk_update_with_history(
+            rows,
+            model,
+            update_fields,
+            batch_size=500,
+            default_user=user,
+            default_date=now,
+            default_change_reason=change_reason,
+        )
+
+    retry_on_lock(update)
+    note_bulk_rows(rows)
+    normalize_completed_entries(rows)
 
 
 def _warm_imported_game_artwork(bulk_media_list):

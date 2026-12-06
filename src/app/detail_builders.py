@@ -86,7 +86,8 @@ def _build_game_length_card(label, value, count):
 
 def _build_game_lengths_context(detail_item):
     """Return template-ready game-length metadata for a stored item."""
-    if not detail_item:
+    # VNDB's one estimate is the Length fact; nothing fills Time to Beat for it.
+    if not detail_item or detail_item.source == Sources.VNDB.value:
         return None
 
     payload = detail_item.provider_game_lengths or {}
@@ -780,6 +781,12 @@ _DETAIL_LINK_BRANDS = {
         "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
         "fallback_text": "IGDB",
     },
+    Sources.VNDB.value: {
+        "chip_classes": "border-violet-400/18 bg-violet-500/[0.07]",
+        "badge_classes": "border-violet-400/28 bg-violet-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "VNDB",
+    },
     Sources.OPENLIBRARY.value: {
         "chip_classes": "border-sky-400/18 bg-sky-500/[0.07]",
         "badge_classes": "border-sky-400/28 bg-sky-500/14",
@@ -863,6 +870,27 @@ _DETAIL_LINK_BRANDS = {
         "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
         "fallback_text": "STM",
     },
+    "steamdb": {
+        "logo_src": static("img/steamdb-logo.svg"),
+        "chip_classes": "border-slate-400/18 bg-slate-500/[0.07]",
+        "badge_classes": "border-slate-400/28 bg-slate-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "SDB",
+    },
+    "protondb": {
+        "logo_src": static("img/protondb-logo.png"),
+        "chip_classes": "border-slate-400/18 bg-slate-500/[0.07]",
+        "badge_classes": "border-slate-400/28 bg-slate-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "PDB",
+    },
+    "pcgamingwiki": {
+        "logo_src": static("img/pcgamingwiki-logo.svg"),
+        "chip_classes": "border-slate-400/18 bg-slate-500/[0.07]",
+        "badge_classes": "border-slate-400/28 bg-slate-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "PCGW",
+    },
     "xbox": {
         "logo_src": static("img/xbox-logo.svg"),
         "chip_classes": "border-green-400/18 bg-green-500/[0.07]",
@@ -917,6 +945,13 @@ _DETAIL_LINK_BRANDS = {
         "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
         "fallback_text": "WD",
     },
+    "rottentomatoes": {
+        "logo_src": static("img/rottentomatoes-logo.svg"),
+        "chip_classes": "border-red-400/18 bg-red-500/[0.07]",
+        "badge_classes": "border-red-400/28 bg-red-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "RT",
+    },
     "letterboxd": {
         "logo_src": static("img/letterboxd-logo.png"),
         "chip_classes": "border-emerald-400/18 bg-emerald-500/[0.07]",
@@ -929,6 +964,34 @@ _DETAIL_LINK_BRANDS = {
         "badge_classes": "border-red-400/28 bg-red-500/14",
         "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
         "fallback_text": "YT",
+    },
+    "radarr": {
+        "logo_src": static("img/radarr-logo.svg"),
+        "chip_classes": "border-amber-400/18 bg-amber-500/[0.07]",
+        "badge_classes": "border-amber-400/28 bg-amber-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "RAD",
+    },
+    "sonarr": {
+        "logo_src": static("img/sonarr-logo.svg"),
+        "chip_classes": "border-sky-400/18 bg-sky-500/[0.07]",
+        "badge_classes": "border-sky-400/28 bg-sky-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "SON",
+    },
+    "seerr": {
+        "logo_src": static("img/seerr-logo.svg"),
+        "chip_classes": "border-violet-400/18 bg-violet-500/[0.07]",
+        "badge_classes": "border-violet-400/28 bg-violet-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "SRR",
+    },
+    "jellyfin": {
+        "logo_src": static("img/jellyfin-logo.svg"),
+        "chip_classes": "border-indigo-400/18 bg-indigo-500/[0.07]",
+        "badge_classes": "border-indigo-400/28 bg-indigo-500/14",
+        "accent_classes": _DETAIL_LINK_ACCENT_CLASSES,
+        "fallback_text": "JF",
     },
     "howlongtobeat": {
         "logo_src": static("img/hltb-logo.png"),
@@ -957,8 +1020,14 @@ def _build_detail_link_entry(label, url, brand_key):
     if not url:
         return None
 
+    normalized_brand_key = _normalize_detail_link_brand_key(brand_key)
+    brand_lookup_key = (
+        "imdb"
+        if normalized_brand_key == "imdbparentsguide"
+        else normalized_brand_key
+    )
     brand = _DETAIL_LINK_BRANDS.get(
-        _normalize_detail_link_brand_key(brand_key),
+        brand_lookup_key,
         _DEFAULT_DETAIL_LINK_BRAND,
     )
     fallback_text = (
@@ -978,10 +1047,31 @@ def _build_detail_link_entry(label, url, brand_key):
     }
 
 
-def _build_detail_link_sections(
-    media_metadata, media_type, identity_provider, display_provider, item=None
+_DETAIL_LINK_GROUP_LABELS = {
+    "Steam": "PC gaming",
+    "SteamDB": "PC gaming",
+    "ProtonDB": "PC gaming",
+    "PCGamingWiki": "PC gaming",
+    "IMDb Parent's Guide": "Guides",
+}
+
+
+def build_detail_link_sections(
+    media_metadata,
+    media_type,
+    identity_provider,
+    display_provider,
+    item=None,
+    viewer=None,
+    *,
+    rt_metadata=None,
+    rt_item=None,
+    rt_season_number=None,
 ):
-    """Return grouped source and external link chips for the media detail action row."""
+    """Return grouped source and external link chips for the media detail action row.
+
+    Shared by the media, season and music detail pages and the detail API.
+    """
     if not isinstance(media_metadata, dict):
         return []
 
@@ -1045,6 +1135,20 @@ def _build_detail_link_sections(
         for name, url in external_links.items():
             append_entry(external_entries, name, url, name)
 
+    if media_type == MediaTypes.GAME.value:
+        external_ids = media_metadata.get("external_ids")
+        external_ids = external_ids if isinstance(external_ids, dict) else {}
+        steam_app_id = external_ids.get("steam_app_id")
+        if not steam_app_id and item is not None:
+            steam_app_id = (item.provider_external_ids or {}).get("steam_app_id")
+        if steam_app_id:
+            from app.providers.igdb import get_steam_links_for_app_id
+
+            existing_labels = {entry["label"] for entry in external_entries}
+            for name, url in get_steam_links_for_app_id(steam_app_id).items():
+                if name not in existing_labels:
+                    append_entry(external_entries, name, url, name)
+
     is_anime = media_type == MediaTypes.ANIME.value or (
         media_type == MediaTypes.TV.value
         and item is not None
@@ -1068,12 +1172,35 @@ def _build_detail_link_sections(
     # doesn't provide, and keeps the chips alive when media_metadata is the stored
     # fallback rather than a live payload (#1077). Appended last so payload links
     # keep their order; identical URLs dedupe through seen_urls.
-    if item is not None:
+    if item is not None and media_type != MediaTypes.EPISODE.value:
         from app.providers import tmdb
 
         stored_links = tmdb.get_external_links(item.provider_external_ids or {})
         for name, url in stored_links.items():
             append_entry(external_entries, name, url, name)
+
+        trakt_url = trakt_popularity_service.trakt_page_url(
+            item.provider_external_ids,
+            media_type,
+            season_number=item.season_number,
+        )
+        if trakt_url:
+            append_entry(external_entries, "Trakt", trakt_url, "trakt")
+
+    # Rotten Tomatoes has no id in provider metadata: the page URL comes from a
+    # lazily-resolved site search (see the rt_extras fragment), so the chip
+    # appears only once the match is already cached. Cache reads only, never a
+    # request on the render path.
+    from app.providers import rottentomatoes
+
+    if media_type in rottentomatoes.LINKED_MEDIA_TYPES:
+        rt_url = rottentomatoes.cached_page_url(
+            media_metadata if rt_metadata is None else rt_metadata,
+            item=rt_item,
+            season_number=rt_season_number,
+        )
+        if rt_url:
+            append_entry(external_entries, "Rotten Tomatoes", rt_url, "rottentomatoes")
 
     sections = []
     if metadata_source_entries:
@@ -1097,8 +1224,31 @@ def _build_detail_link_sections(
                 "entries": tracking_source_entries,
             }
         )
-    if external_entries:
-        sections.append({"title": "External links", "entries": external_entries})
+    # Game-page and guide links get their own groups, like Players and
+    # Downloads, so "External links" stays the general reference sites.
+    grouped = {title: [] for title in _DETAIL_LINK_GROUP_LABELS.values()}
+    other_entries = []
+    for entry in external_entries:
+        title = _DETAIL_LINK_GROUP_LABELS.get(entry["label"])
+        (grouped[title] if title else other_entries).append(entry)
+    if other_entries:
+        sections.append({"title": "External links", "entries": other_entries})
+    sections.extend(
+        {"title": title, "entries": entries}
+        for title, entries in grouped.items()
+        if entries
+    )
+    if viewer is not None:
+        from integrations.arr_library import server_link_groups
+
+        for title, links in server_link_groups(
+            viewer, identity_provider, media_type, media_metadata.get("media_id"), item=item,
+        ):
+            entries = []
+            for label, url, brand in links:
+                append_entry(entries, label, url, brand)
+            if entries:
+                sections.append({"title": title, "entries": entries})
     return sections
 
 
@@ -1202,14 +1352,21 @@ def _build_detail_person_rows(media_metadata, item=None):
             cast[:20],
             view_all_url=view_all_url,
             view_all_text=view_all_text,
+            card_width_class="w-44",
         ),
-        "crew_row": _build_static_row("detail-crew", "Crew", crew[:20]),
-        "recommendations_row": _build_static_row(
+        "crew_row": _build_static_row(
+            "detail-crew", "Crew", crew[:20], card_width_class="w-44"
+        ),
+        "seasons_row": _build_static_row(
+            "detail-seasons", "Seasons", (media_metadata.get("related") or {}).get("seasons") or [],
+            card_width_class="w-44",
+        ),
+        "recommendations_row": {**_build_static_row(
             "detail-recommendations",
             "Recommendations",
             recommendations,
-            card_width_class="w-36",
-        ),
+            card_width_class="w-44",
+        ), "card_surface": "detail_recommendations"},
     }
 
 
@@ -1237,14 +1394,8 @@ def _book_author_keys(item):
     }
 
 
-def build_other_book_formats(user, item):
-    """Return links to the user's other tracked formats of the same book.
-
-    An audiobook and an ebook are separate Items on purpose (their progress
-    units differ), so this only links them. Two Items match when they share an
-    ISBN, or share a title and at least one author. Only the viewer's own
-    tracked books are considered.
-    """
+def _other_book_items(user, item):
+    """Return the viewer's other tracked Items that are the same book."""
     if (
         item is None
         or item.media_type != MediaTypes.BOOK.value
@@ -1262,7 +1413,7 @@ def build_other_book_formats(user, item):
         media_type=MediaTypes.BOOK.value,
         book__user=user,
     ).exclude(pk=item.pk)
-    chips = []
+    matches = []
     for other in candidates.distinct():
         same_isbn = bool(isbns & _book_isbns(other))
         same_work = (
@@ -1270,13 +1421,44 @@ def build_other_book_formats(user, item):
             and title_key == Item._title_comparison_key(other.title)
             and bool(authors & _book_author_keys(other))
         )
-        if not (same_isbn or same_work):
-            continue
-        label = _BOOK_FORMAT_LABELS.get((other.format or "").lower(), "Book")
-        chips.append(
+        if same_isbn or same_work:
+            matches.append(other)
+    return matches
+
+
+def _book_format_label(book_item):
+    return _BOOK_FORMAT_LABELS.get((book_item.format or "").lower(), "Book")
+
+
+def build_book_formats(user, item):
+    """Return the formats of this book the viewer tracks, or [] if only one.
+
+    An audiobook and an ebook are separate Items on purpose (their progress
+    units differ), so this only lists and links them. Two Items match when
+    they share an ISBN, or share a title and at least one author. The current
+    Item has no link. Audiobooks sort last, and when several audiobooks are
+    tracked each is labelled with its narrator so they can be told apart.
+    """
+    others = _other_book_items(user, item)
+    if not others:
+        return []
+
+    items = sorted(
+        [item, *others],
+        key=lambda book: (_book_format_label(book) == "Audiobook", book.pk),
+    )
+    audiobook_count = sum(_book_format_label(book) == "Audiobook" for book in items)
+    formats = []
+    for book in items:
+        label = _book_format_label(book)
+        narrators = ", ".join(book.narrators or [])
+        if label == "Audiobook" and audiobook_count > 1 and narrators:
+            label = f"{label} ({narrators})"
+        formats.append(
             {
                 "label": label,
-                "href": app_tags.media_url(other),
+                "href": None if book.pk == item.pk else app_tags.media_url(book),
             },
         )
-    return chips
+    return formats
+

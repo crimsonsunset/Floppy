@@ -16,6 +16,19 @@ from api.helpers import (
     MEDIA_TYPE_COMPLETE_VALID_LIST,
     MEDIA_TYPE_VALID_LIST,
 )
+from app.services.metadata_fields import CATALOG_PROVIDERS, FIELDS, RATING_PROVIDERS
+
+FLOPPY_ADDRESS_PROPERTIES = {
+    "floppy_id": {"type": "string", "format": "uuid"},
+    "floppy_kind": {
+        "type": "string",
+        "enum": ["movie", "show", "season", "episode"],
+    },
+}
+FLOPPY_REFERENCE_PROPERTIES = {
+    **FLOPPY_ADDRESS_PROPERTIES,
+    "group_id": {"type": "string", "format": "uuid"},
+}
 
 
 class OpenApiTextYamlRenderer(OpenApiYamlRenderer):
@@ -55,13 +68,84 @@ class LiveSchemaView(SpectacularAPIView):
         """Serve dynamic OpenAPI schema with text/yaml content-type and inline disposition."""
         response = super().get(request, *args, **kwargs)
         is_json = request.accepted_renderer.format == "json"
+        disposition = "attachment" if request.query_params.get("download") == "1" else "inline"
         response["Content-Disposition"] = (
-            f'inline; filename="openapi-live.{"json" if is_json else "yaml"}"'
+            f'{disposition}; filename="openapi-live.{"json" if is_json else "yaml"}"'
         )
         return response
 
 
 STATUS_LABELS_BY_CODE = {code: label for label, code in MEDIA_STATUS_MAP.items()}
+
+
+_PROVIDER_ORDER = {
+    "type": "array", "uniqueItems": True,
+    "items": {"type": "string", "enum": list(CATALOG_PROVIDERS)},
+}
+_FIELD_ENTRY = {
+    "type": "object",
+    "required": ["value", "origin", "provider", "language"],
+    "properties": {
+        "value": {"type": "string", "nullable": True},
+        "origin": {"type": "string", "enum": ["provider", "manual", "shared", "unknown", "unavailable"]},
+        "provider": {"type": "string", "nullable": True},
+        "language": {"type": "string", "nullable": True},
+        "source_kind": {"type": "string"},
+        "source_id": {"type": "string", "format": "uuid"},
+        "image_url": {"type": "string", "description": "Renderable artwork URL; value retains the original reference."},
+    },
+}
+_RATING_VISIBILITY = {
+    "type": "object", "additionalProperties": False,
+    "properties": {provider: {"type": "boolean"} for provider in RATING_PROVIDERS},
+}
+METADATA_PREFERENCES_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "default_order": _PROVIDER_ORDER,
+        "field_orders": {
+            "type": "object", "additionalProperties": False,
+            "properties": dict.fromkeys(FIELDS, _PROVIDER_ORDER),
+        },
+        "rating_visibility": _RATING_VISIBILITY,
+    },
+}
+_RATING_ENTRY = {
+    "type": "object", "required": ["score", "scale", "vote_count"],
+    "properties": {
+        "score": {"type": "number"}, "scale": {"type": "number"},
+        "vote_count": {"type": "integer", "nullable": True},
+    },
+}
+METADATA_SELECTION_SCHEMA = {
+    "type": "object", "additionalProperties": True,
+    "properties": {
+        "field_selection": {"type": "object", "additionalProperties": _FIELD_ENTRY, "required": list(FIELDS)},
+        "provider_ratings": {"type": "object", "additionalProperties": _RATING_ENTRY},
+        "metadata_active_fields": {"type": "array", "items": {"type": "string", "enum": list(FIELDS)}},
+        "rating_visibility": _RATING_VISIBILITY,
+        "metadata_field_url_template": {
+            "type": "string", "description": "Private edit URL. Replace {field} with the field name.",
+        },
+    },
+}
+
+DETAIL_PAGE_SCHEMA = {
+    **METADATA_SELECTION_SCHEMA,
+    "properties": {
+        **METADATA_SELECTION_SCHEMA["properties"],
+        "children": {
+            "type": "object",
+            "properties": {
+                "grouped_anime": {
+                    "type": "boolean",
+                    "description": "On anime titles, true for a show organized into seasons and false for a flat title.",
+                },
+            },
+            "additionalProperties": True,
+        },
+    },
+}
 
 MEDIA_TYPE_PARAM = OpenApiParameter(
     name="media_type",
@@ -105,6 +189,18 @@ MEDIA_TYPE_TV_ONLY_PARAM = OpenApiParameter(
 
 MEDIA_LIST_FILTER_PARAMS = [
     OpenApiParameter(
+        name="updated_since",
+        type=str,
+        location=OpenApiParameter.QUERY,
+        description=(
+            "ISO 8601 date or datetime. Only entries changed at or after it, "
+            "judged by each result's `updated_at`, which moves on any edit "
+            "(status, score, progress, dates, notes, lists, tags, episodes). "
+            "Pair with `GET /library/activity/` to skip a sync when nothing "
+            "changed and `GET /library/deleted/` for removed entries."
+        ),
+    ),
+    OpenApiParameter(
         name="status",
         type=str,
         location=OpenApiParameter.QUERY,
@@ -146,6 +242,18 @@ MEDIA_LIST_FILTER_PARAMS = [
         enum=["all", "caught_up", "not_caught_up"],
         description="Currently meaningful for TV and anime lists.",
     ),
+    OpenApiParameter(
+        name="initial",
+        type=str,
+        location=OpenApiParameter.QUERY,
+        description="A to Z rail: `a`-`z`, `0-9` or `other`; anything else means all titles.",
+    ),
+    OpenApiParameter(
+        name="separate_entries", type=str, enum=["0", "1"], location=OpenApiParameter.QUERY,
+        description="Show each matching tracking entry separately for movies, anime, manga, games and books.",
+    ),
+    OpenApiParameter(name="group_by", type=str, enum=["item", "series", "franchise"], location=OpenApiParameter.QUERY),
+    OpenApiParameter(name="group", type=str, location=OpenApiParameter.QUERY, description="Games group key from the library groups response."),
     OpenApiParameter(name="genre", type=str, location=OpenApiParameter.QUERY),
     OpenApiParameter(
         name="implied_genre",
@@ -290,6 +398,11 @@ MEDIA_LIST_FILTER_PARAMS = [
         description="Legacy alias for `tag=<value>&tag_mode=not`.",
     ),
     OpenApiParameter(name="search", type=str, location=OpenApiParameter.QUERY),
+    OpenApiParameter(name="title", type=str, location=OpenApiParameter.QUERY),
+    OpenApiParameter(
+        name="title_mode", type=str, location=OpenApiParameter.QUERY,
+        enum=["contains", "not_contains", "is", "is_not", "starts_with", "ends_with"],
+    ),
     OpenApiParameter(
         name="sort",
         type=str,
@@ -365,6 +478,12 @@ MEDIA_LIST_ROOT_PARAMS = [
 
 HISTORY_LIST_PARAMS = [
     OpenApiParameter(
+        name="artwork",
+        type=str,
+        location=OpenApiParameter.QUERY,
+        description="`list` adds `landscape`, `landscape_pending` and `release_year` to every grouped entry.",
+    ),
+    OpenApiParameter(
         name="limit",
         type=int,
         location=OpenApiParameter.QUERY,
@@ -439,6 +558,12 @@ HISTORY_LIST_PARAMS = [
         type=str,
         location=OpenApiParameter.QUERY,
         description="Filter music entries by an implied (derived) genre name.",
+    ),
+    OpenApiParameter(
+        name="genre_any",
+        type=str,
+        location=OpenApiParameter.QUERY,
+        description="Match any comma-separated name across genres and implied genres.",
     ),
     OpenApiParameter(
         name="media_id",

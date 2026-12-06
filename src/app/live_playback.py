@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from urllib.parse import quote
 
@@ -15,6 +17,7 @@ from django.utils.http import RFC3986_SUBDELIMS, escape_leading_slashes
 from django.utils.text import slugify
 
 from app import helpers
+from app.helpers import coerce_int as _coerce_int
 from app.metadata_utils import ANIME_SUPPLEMENT_GENRE, genre_list_has_name
 from app.models import Item, MediaTypes, Sources
 from app.models.episode_runtimes import (
@@ -28,6 +31,7 @@ PLAYBACK_CACHE_PREFIX = "active_playback_v2"
 PLAYBACK_CACHE_TIMEOUT_SECONDS = 6 * 60 * 60
 PLAYBACK_HARD_STALE_SECONDS = 4 * 60 * 60
 PLAYBACK_PAUSE_STALE_SECONDS = 45 * 60
+PLAYBACK_END_BUFFER_SECONDS = 30
 PLAYBACK_SCROBBLE_BUFFER_SECONDS = 30  # small buffer after calculated end time
 # Watched threshold the media servers scrobble at, used as the floor for a
 # scrobbled title's progress when the event carries no view offset.
@@ -46,6 +50,49 @@ PLAYBACK_PROGRESS_EVENTS = (
     "media.scrobble",
 )
 PLAYBACK_COMPLETION_TAIL_RATIO = 0.1
+
+# Receipt time of the webhook being processed. Watching a title closes its
+# resume point from a post_save signal, which no caller can hand the time to.
+_WEBHOOK_EVENT_AT: ContextVar[float | None] = ContextVar(
+    "webhook_event_at",
+    default=None,
+)
+
+
+@contextmanager
+def webhook_event_time(event_at: float | None):
+    """Date progress completions inside the block with a webhook's receipt time.
+
+    A completion with a receipt time is ordered against ``last_event_at`` like
+    any other webhook progress write. Outside a block, completions come from the
+    UI or API and leave the clock alone.
+    """
+    token = _WEBHOOK_EVENT_AT.set(event_at)
+    try:
+        yield
+    finally:
+        _WEBHOOK_EVENT_AT.reset(token)
+
+
+def current_webhook_event_at() -> float | None:
+    """Return the receipt time of the webhook being processed, if any."""
+    return _WEBHOOK_EVENT_AT.get()
+
+
+def close_resume_point_without_play(user_id: int, item_id: int) -> None:
+    """Date a watched title's resume point when no play row was saved.
+
+    A deduplicated completion saves no history, so the post_save signal that
+    closes the resume point never runs. Its receipt time must still move the
+    clock, or an older pause processed later reopens the title. Outside a
+    webhook there is no receipt time and nothing to order, so this does nothing.
+    """
+    event_at = current_webhook_event_at()
+    if event_at is None:
+        return
+    from api.fork_views_playback import complete_playback_progress
+
+    complete_playback_progress(user_id, item_id, event_at=event_at)
 
 # Types a manual Check-in can put on the card. Media servers only report movies
 # and episodes; these have no runtime to play against, so the card shows elapsed
@@ -81,11 +128,11 @@ def _cache_key(user_id: int, slot: str | None = None) -> str:
     return f"{PLAYBACK_CACHE_PREFIX}:{user_id}"
 
 
-def _coerce_int(value, default=None):
+def _coerce_float(value, default=None):
     try:
         if value is None:
             return default
-        return int(value)
+        return float(value)
     except (TypeError, ValueError):
         return default
 
@@ -303,7 +350,7 @@ def _store_playback_progress(
     duration_seconds: int | None,
     item: Item | None = None,
     provider_completed: bool | None = None,
-    event_at: int | None = None,
+    event_at: float | None = None,
 ) -> None:
     """Mirror a webhook position into the durable progress store.
 
@@ -398,7 +445,7 @@ def store_playback_progress(
     duration_seconds: int | None,
     item: Item,
     provider_completed: bool | None = None,
-    event_at: int | None = None,
+    event_at: float | None = None,
 ) -> None:
     """Persist a stop position against an Item resolved by webhook processing."""
     _store_playback_progress(
@@ -460,9 +507,10 @@ def apply_playback_event(
     store_progress: bool = False,
     provider_completed: bool | None = None,
     image: str | None = None,
+    mapped_item: Item | None = None,
     checkin_token: str | None = None,
     ends_at_ts: int | None = None,
-    event_ts: int | None = None,
+    event_ts: float | None = None,
     slot: str | None = None,
 ) -> None:
     """Update live playback cache state from a webhook event.
@@ -488,7 +536,9 @@ def apply_playback_event(
 
     ``event_ts`` is when the request arrived, not when it was processed. A
     queued play can otherwise overtake the scrobble that finished after it and
-    leave the card (or progress row) showing an earlier state.
+    leave the card (or progress row) showing an earlier state. It keeps its
+    fraction of a second, stored on the card as ``event_ts``; the card's other
+    timestamps stay whole seconds.
     """
     if playback_media_type not in (
         MediaTypes.MOVIE.value,
@@ -507,8 +557,8 @@ def apply_playback_event(
     key = _cache_key(user_id, slot)
     existing_state = cache.get(key)
     now_ts = _now_ts()
-    event_ts = _coerce_int(event_ts)
-    effective_ts = event_ts if event_ts is not None else now_ts
+    event_ts = _coerce_float(event_ts)
+    effective_ts = int(event_ts) if event_ts is not None else now_ts
     out_of_order = bool(
         event_ts is not None
         and existing_state
@@ -518,7 +568,13 @@ def apply_playback_event(
             media_id=media_id,
             playback_media_type=playback_media_type,
         )
-        and event_ts < _coerce_int(existing_state.get("updated_at_ts"), 0)
+        # Cards written before ``event_ts`` was stored, or by a write with no
+        # receipt time, only have the whole-second ``updated_at_ts``.
+        and event_ts
+        < max(
+            _coerce_float(existing_state.get("event_ts"), 0),
+            _coerce_int(existing_state.get("updated_at_ts"), 0),
+        )
     )
     if out_of_order:
         logger.info(
@@ -560,6 +616,8 @@ def apply_playback_event(
                 progress_percent if stop_offset is None else None
             )
             existing_state["updated_at_ts"] = effective_ts
+            if event_ts is not None:
+                existing_state["event_ts"] = event_ts
             existing_state["pause_expires_at_ts"] = None
             existing_state["scrobble_expires_at_ts"] = None
             existing_state["status"] = PLAYBACK_STATUS_STOPPED
@@ -585,6 +643,7 @@ def apply_playback_event(
                 episode_number=stop_episode,
                 view_offset_seconds=view_offset_seconds,
                 duration_seconds=duration_seconds,
+                item=mapped_item,
                 provider_completed=provider_completed,
                 event_at=event_ts,
             )
@@ -612,6 +671,7 @@ def apply_playback_event(
                 episode_number=store_episode,
                 view_offset_seconds=view_offset_seconds,
                 duration_seconds=duration_seconds,
+                item=mapped_item,
                 provider_completed=provider_completed,
                 event_at=event_ts,
             )
@@ -710,10 +770,13 @@ def apply_playback_event(
         "started_at_ts": started_at_ts,
         "status": status,
         "updated_at_ts": effective_ts,
+        "event_ts": event_ts,
         "expires_at_ts": effective_ts + PLAYBACK_HARD_STALE_SECONDS,
         "pause_expires_at_ts": None,
         "scrobble_expires_at_ts": None,
     }
+    if mapped_item is not None:
+        state["mapped_item_id"] = mapped_item.pk
 
     if checkin_token:
         state["checkin_token"] = checkin_token
@@ -747,7 +810,16 @@ def apply_playback_event(
         rating_key=rating_key,
         media_id=media_id,
         playback_media_type=playback_media_type,
-    ) and existing_state.get("image"):
+    ) and (
+        existing_state.get("image")
+        and existing_state.get("mapped_item_id") == state.get("mapped_item_id")
+        and not (
+            mapped_item
+            and state["source"] == Sources.TMDB.value
+            and existing_state["image"] == mapped_item.image
+            and existing_state.get("image_source") != "fallback"
+        )
+    ):
         state["image"] = existing_state["image"]
         state["image_source"] = existing_state.get("image_source")
         state["image_resolved_at_ts"] = existing_state.get(
@@ -762,7 +834,10 @@ def apply_playback_event(
     else:
         # Runs in the webhook Celery worker, so provider calls are
         # allowed here; the request path only ever reads the result.
-        _attach_resolved_image(state)
+        from app.providers.services import cached_provider_reads
+
+        with cached_provider_reads(enabled=mapped_item is not None):
+            _attach_resolved_image(state)
 
     set_user_playback_state(user_id, state, slot)
 
@@ -787,6 +862,7 @@ def apply_playback_event(
             episode_number=store_episode,
             view_offset_seconds=view_offset_seconds,
             duration_seconds=duration_seconds,
+            item=mapped_item,
             provider_completed=provider_completed,
             event_at=event_ts,
         )
@@ -799,11 +875,12 @@ def apply_plex_event(
     playback_media_type: str | None,
     media_id: str | None = None,
     source: str = Sources.TMDB.value,
+    mapped_item: Item | None = None,
     season_number: int | None = None,
     episode_number: int | None = None,
     store_progress: bool = True,
     provider_completed: bool | None = None,
-    event_ts: int | None = None,
+    event_ts: float | None = None,
 ) -> None:
     """Plex-specific wrapper: extract fields and delegate."""
     event_type = payload.get("event")
@@ -821,6 +898,7 @@ def apply_plex_event(
         playback_media_type=playback_media_type,
         media_id=media_id,
         source=source,
+        mapped_item=mapped_item,
         rating_key=str(raw_rk).strip() or None,
         title=metadata.get("title"),
         series_title=metadata.get("grandparentTitle"),
@@ -889,6 +967,20 @@ def get_user_playback_state(
         clear_user_playback_state(user_id, slot)
         return None
 
+    if (
+        state.get("status") == PLAYBACK_STATUS_PLAYING
+        and state.get("event_type") == "media.play"
+        and not state.get("checkin_token")
+    ):
+        duration = _coerce_int(state.get("duration_seconds"), 0)
+        offset = max(0, _coerce_int(state.get("view_offset_seconds"), 0))
+        updated_at = _coerce_int(state.get("updated_at_ts"), 0)
+        if duration > 0 and updated_at > 0:
+            estimated_end = updated_at + max(0, duration - offset)
+            if now_ts >= estimated_end + PLAYBACK_END_BUFFER_SECONDS:
+                # Keep the last event available for ordering and a late stop.
+                return None
+
     state_copy = dict(state)
     state_copy["estimated_progress_seconds"] = _estimate_progress_seconds(
         state_copy,
@@ -898,12 +990,8 @@ def get_user_playback_state(
 
 
 def _format_clock(total_seconds: int) -> str:
-    seconds = max(0, int(total_seconds or 0))
-    hours, remainder = divmod(seconds, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
+    """Return clock text for a playback position; missing or negative is "0:00"."""
+    return helpers.seconds_to_clock(max(0, int(total_seconds or 0)))
 
 
 def _learn_runtime(state: dict, duration_seconds: int | None) -> None:
@@ -931,15 +1019,19 @@ def _learn_runtime(state: dict, duration_seconds: int | None) -> None:
 
 def _resolve_state_item(state: dict):
     """Look up a DB Item matching the playback state."""
-    media_id = str(state.get("media_id") or "").strip()
-    source = state.get("source") or Sources.TMDB.value
-    playback_media_type = state.get("media_type")
+    items = Item.objects.select_related("floppy_identity")
+    if mapped_item_id := state.get("mapped_item_id"):
+        return items.filter(pk=mapped_item_id).first()
 
+    media_id = str(state.get("media_id") or "").strip()
     if not media_id:
         return None
 
+    source = state.get("source") or Sources.TMDB.value
+    playback_media_type = state.get("media_type")
+
     if playback_media_type == MediaTypes.MOVIE.value:
-        return Item.objects.filter(
+        return items.filter(
             media_id=media_id,
             source=source,
             media_type=MediaTypes.MOVIE.value,
@@ -952,7 +1044,7 @@ def _resolve_state_item(state: dict):
         if season_number is None or episode_number is None:
             return None
 
-        return Item.objects.filter(
+        return items.filter(
             media_id=media_id,
             source=source,
             media_type=MediaTypes.EPISODE.value,
@@ -961,7 +1053,7 @@ def _resolve_state_item(state: dict):
         ).first()
 
     if playback_media_type in SESSION_MEDIA_TYPES:
-        return Item.objects.filter(
+        return items.filter(
             media_id=media_id,
             source=source,
             media_type=playback_media_type,
@@ -995,7 +1087,7 @@ def _app_path(path: str = "") -> str:
     imports allauth, which workers leave out of INSTALLED_APPS — the same
     constraint ``audiobookshelf_cover.build_cover_proxy_url`` works around.
     Callers pass the route from ``app/urls.py`` (``home``, ``media_details``,
-    ``season_details``); ``LiveDetailsUrlTests`` holds them to it.
+    ``season_details``, ``floppy_identity_detail``); tests hold them to it.
 
     A worker also never handles a request, so the script prefix stays at its
     "/" default and never picks up a BASE_URL subpath. Apply it by hand only
@@ -1149,14 +1241,16 @@ def _fetch_episode_still(show_id, season_number, episode_number):
     if cached is not None:
         return cached
 
+    from app.providers import services, tmdb
+
     result = (None, "none")
     try:
-        from app.providers import tmdb
-
         ep_data = tmdb.episode(show_id, season_number, episode_number)
         image = ep_data.get("image")
         if helpers.has_real_image(image):
             result = (image, ep_data.get("image_source") or "primary")
+    except services.ProviderCacheMissError:
+        return result
     except Exception:  # noqa: S110
         pass
 
@@ -1188,7 +1282,10 @@ def resolve_state_image(user_id: int, slot: str | None = None) -> None:
     state = cache.get(_cache_key(user_id, slot))
     if not state or state.get("image"):
         return
-    _attach_resolved_image(state)
+    from app.providers.services import cached_provider_reads
+
+    with cached_provider_reads(enabled=bool(state.get("mapped_item_id"))):
+        _attach_resolved_image(state)
     if state.get("image"):
         set_user_playback_state(user_id, state, slot)
 
@@ -1261,7 +1358,8 @@ def _resolve_landscape_image(state, state_item):
         backdrop = helpers.get_tmdb_backdrop_image(MediaTypes.TV.value, show_id)
         if backdrop:
             return backdrop, "fallback"
-
+        if state.get("mapped_item_id") and state_item and helpers.has_real_image(state_item.image):
+            return state_item.image, "fallback"
         return settings.IMG_NONE, "none"
 
     # ── Movie / other: use backdrop ────────────────────────────
@@ -1279,7 +1377,7 @@ def _resolve_landscape_image(state, state_item):
             return backdrop, "primary"
 
     if state_item and helpers.has_real_image(getattr(state_item, "image", None)):
-        return state_item.image, "primary"
+        return state_item.image, "fallback" if state.get("mapped_item_id") else "primary"
 
     return settings.IMG_NONE, "none"
 
@@ -1320,6 +1418,7 @@ def build_home_playback_card(user, slot: str | None = None) -> dict | None:
         return None
 
     from app import checkin
+    from app.services.floppy_identity import identity_for_item
 
     control = checkin.card_control(user.id, state)
     state_item = _resolve_state_item(state)
@@ -1378,7 +1477,11 @@ def build_home_playback_card(user, slot: str | None = None) -> dict | None:
             ):
                 library_media_type = MediaTypes.ANIME.value
 
+    identity = identity_for_item(state_item)
     return {
+        "floppy_reference": (
+            {"floppy_id": str(identity.pk), "floppy_kind": identity.kind} if identity else {}
+        ),
         "checkin_control": control,
         "title": title,
         "subtitle": subtitle,
@@ -1392,7 +1495,11 @@ def build_home_playback_card(user, slot: str | None = None) -> dict | None:
             if status in (PLAYBACK_STATUS_PAUSED, PLAYBACK_STATUS_STOPPED)
             else "Playing"
         ),
-        "details_url": _build_details_url(state, library_media_type=library_media_type),
+        "details_url": (
+            _app_path(f"floppy/{identity.kind}/{identity.pk}/")
+            if identity
+            else _build_details_url(state, library_media_type=library_media_type)
+        ),
         "progress_display": progress_display,
         "progress_percent": progress_percent,
         "offset_seconds": max(0, _coerce_int(state.get("view_offset_seconds"), 0)),

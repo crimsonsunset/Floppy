@@ -1,5 +1,6 @@
 """Verify each MCP tool issues the correct HTTP request against the API."""
 import json
+from uuid import uuid4
 
 import httpx
 import respx
@@ -15,10 +16,22 @@ def ok(payload=None):
 async def test_search_media(api_base_url):
     with respx.mock:
         route = respx.get(f"{api_base_url}/search/movie").mock(return_value=ok())
-        await server.search_media("movie", "matrix", page=2)
+        await server.search_media("movie", "matrix", limit=5, offset=10)
         req = route.calls.last.request
         assert req.url.params["search"] == "matrix"
-        assert req.url.params["page"] == "2"
+        assert req.url.params["limit"] == "5"
+        assert req.url.params["offset"] == "10"
+        assert "page" not in req.url.params
+        assert "source" not in req.url.params
+
+
+async def test_search_media_forwards_source(api_base_url):
+    with respx.mock:
+        route = respx.get(f"{api_base_url}/search/book").mock(return_value=ok())
+        await server.search_media("book", "scientific ontology", source="openlibrary")
+        req = route.calls.last.request
+        assert req.url.params["search"] == "scientific ontology"
+        assert req.url.params["source"] == "openlibrary"
 
 
 async def test_search_tracked_media(api_base_url):
@@ -661,6 +674,9 @@ async def test_every_public_tool_is_registered_on_the_dispatcher():
         "search_media",
         "resolve_game",
         "get_media_state",
+        "get_floppy_identity",
+        "record_floppy_watch",
+        "set_floppy_relationship",
         "search_tracked_media",
         "get_discover",
         "get_home",
@@ -835,3 +851,65 @@ async def test_track_media_multiple_game_sessions_stay_separate(api_base_url):
     assert result["operation"]["outcome"] == "appended"
     assert result["operation"]["consumption_id"] == 2
     assert result["operation"]["applied"]["progress_unit"] == "minutes"
+
+
+async def test_track_media_sends_idempotency_key_and_reports_replay(api_base_url):
+    with respx.mock:
+        respx.get(f"{api_base_url}/media/game/igdb/7").mock(
+            return_value=_tracked([{"consumption_id": 1, "status": "Completed"}]),
+        )
+        post = respx.post(f"{api_base_url}/media/game").mock(
+            return_value=Response(
+                201,
+                json={"consumption_id": 2, "idempotent_replayed": True},
+            ),
+        )
+        result = await server.track_media(
+            "game",
+            "igdb",
+            "7",
+            mode="new_play",
+            idempotency_key="play-2019-03-07",
+        )
+    assert post.calls.last.request.headers["Idempotency-Key"] == "play-2019-03-07"
+    assert result["operation"]["outcome"] == "skipped"
+    assert result["operation"]["consumption_id"] == 2
+
+
+async def test_track_media_omits_idempotency_header_by_default(api_base_url):
+    with respx.mock:
+        respx.get(f"{api_base_url}/media/game/igdb/7").mock(
+            return_value=Response(404, json={"detail": "nope"}),
+        )
+        post = respx.post(f"{api_base_url}/media/game").mock(
+            return_value=Response(201, json={"consumption_id": 3}),
+        )
+        await server.track_media("game", "igdb", "7")
+    assert "Idempotency-Key" not in post.calls.last.request.headers
+
+async def test_permanent_watch_and_relationship_routes(api_base_url):
+    a, b, op = uuid4(), uuid4(), uuid4()
+    resource = f"{api_base_url}/floppy/movie/{a}/"
+    with respx.mock:
+        detail = respx.get(resource).mock(return_value=ok({"floppy_id": str(a)}))
+        watch = respx.post(resource + "watch/").mock(
+            return_value=ok({"play_type": "movieplay"}),
+        )
+        link = respx.post(resource + "link/").mock(return_value=ok())
+        assert await server.get_floppy_identity("movie", a) == {"floppy_id": str(a)}
+        assert await server.record_floppy_watch("movie", a, op, edition=b) == {
+            "play_type": "movieplay",
+        }
+        await server.set_floppy_relationship(
+            "movie", a, b, "link", "edition", "personal",
+        )
+        assert json.loads(watch.calls.last.request.content) == {
+            "operation_id": str(op),
+            "edition": str(b),
+        }
+        assert json.loads(link.calls.last.request.content) == {
+            "scope": "personal",
+            "relationship": "edition",
+            "target": str(b),
+        }
+        assert detail.call_count == 1

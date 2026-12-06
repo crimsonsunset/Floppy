@@ -34,7 +34,7 @@ from lists.views_helpers import (
     _extract_list_search_results,
     _list_item_title_fields_from_metadata,
     _maybe_backfill_episode_title,
-    list_has_item_identity,
+    add_list_item_once,
     list_metadata_language,
 )
 
@@ -56,6 +56,8 @@ def add_list_item_page(request, list_id):
     )
 
     if not custom_list.user_can_edit(request.user):
+        if custom_list.user_can_view(request.user):
+            return HttpResponse(status=403)
         msg = "You do not have permission to add items to this list"
         raise Http404(msg)
 
@@ -101,6 +103,8 @@ def add_list_item_search(request, list_id):
     )
 
     if not custom_list.user_can_edit(request.user):
+        if custom_list.user_can_view(request.user):
+            return HttpResponse(status=403)
         msg = "You do not have permission to add items to this list"
         raise Http404(msg)
 
@@ -269,6 +273,8 @@ def add_list_item_submit(request, list_id):
     )
 
     if not custom_list.user_can_edit(request.user):
+        if custom_list.user_can_view(request.user):
+            return HttpResponse(status=403)
         messages.error(
             request, gettext("You do not have permission to edit this list.")
         )
@@ -348,18 +354,13 @@ def add_list_item_submit(request, list_id):
         fallback_media_type=item.media_type,
     )
 
-    if list_has_item_identity(custom_list, item):
+    if not add_list_item_once(custom_list, item, request.user, added_by=request.user):
         messages.info(
             request,
             gettext('"%(value_1)s" is already in this list.') % {"value_1": item.title},
         )
         return _redirect_after_submit(redirect("list_add_item", list_id=list_id))
 
-    CustomListItem.objects.create(
-        custom_list=custom_list,
-        item=item,
-        added_by=request.user,
-    )
     logger.info("%s added to %s from quick add search.", item, custom_list)
     ListActivity.objects.create(
         custom_list=custom_list,

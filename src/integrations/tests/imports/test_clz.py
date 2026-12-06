@@ -479,11 +479,29 @@ class CLZMediaTypeTests(TestCase):
     def test_overwrite_deletes_the_emptied_placeholder(self):
         """The old Movie placeholder goes once nothing references it."""
         old_item, _, wishlist = self.legacy_movie_import()
+        address = old_item.floppy_identity
         wishlist.customlistitem_set.all().delete()
 
         self.run_import(CLZ_COMICS_EXPORT_CSV, mode="overwrite")
 
         self.assertFalse(Item.objects.filter(id=old_item.id).exists())
+        address.refresh_from_db()
+        self.assertIsNone(address.item_id)
+        self.assertEqual(address.original_item_id, old_item.pk)
+        self.assertEqual(address.original_title, "Death Note [GER]")
+
+    def test_overwrite_keeps_an_explicitly_linked_old_movie(self):
+        from app.services.floppy_identity import set_relationship
+
+        old, _, wishlist = self.legacy_movie_import()
+        alternate = Item.objects.create(source="tmdb", media_type="movie", media_id="810", title="Alternate")
+        CustomListItem.objects.create(custom_list=wishlist, item=alternate)
+        set_relationship(self.user, old.floppy_identity, alternate.floppy_identity, "link")
+        wishlist.customlistitem_set.filter(item=old).delete()
+
+        self.run_import(CLZ_COMICS_EXPORT_CSV, mode="overwrite")
+
+        self.assertTrue(Item.objects.filter(pk=old.pk).exists())
 
     def test_overwrite_reports_old_wishlist_rows_without_deleting(self):
         """A same-titled Movie wishlist entry is reported, never removed.
@@ -666,6 +684,26 @@ class CLZNativeExportTests(TestCase):
         )
 
         self.assertEqual(len(records), 1)
+
+    def test_user_defined_fields_come_through_by_name(self):
+        """Each udf value is named by its definition, not merged into one list."""
+        udf = (
+            '<udfdefinition uuid="a1" name="Shelf Row 1"></udfdefinition>'
+            '<udfdefinition uuid="b2" name="Shelf Row 2"></udfdefinition>'
+        )
+        values = (
+            '<udfs><udf uuid="a1"><value>Slot 1</value></udf>'
+            '<udf uuid="b2"><value>Slot 2</value></udf></udfs>'
+        )
+        record = NATIVE_RECORDS[0].replace("</comic>", values + "</comic>")
+
+        records, columns = clz.parse_xml(
+            upload("e.xml", native_export(record, udf=udf)),
+        )
+
+        self.assertEqual(records[0]["Shelf Row 1"], "Slot 1")
+        self.assertEqual(records[0]["Shelf Row 2"], "Slot 2")
+        self.assertNotIn("Udfs Udf Value", columns)
 
     def test_an_empty_envelope_is_reported(self):
         """A native export with no comics fails loudly, not as a silent import."""

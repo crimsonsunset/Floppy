@@ -22,25 +22,32 @@ from app.history_cache_utils import (
     expand_history_media_types,
     history_deferred_item_fields,
 )
-from app.history_entry_builders import flat_anime_episode_watches
+from app.history_entry_builders import (
+    flat_anime_episode_watches,
+    history_anime_rows,
+    history_bound_items,
+    history_movie_rows,
+)
 from app.models import (
     Album,
     AlbumTracker,
     Anime,
     BoardGame,
     Book,
+    BookListeningSession,
     Comic,
     Episode,
     Game,
     Item,
     Manga,
     MediaTypes,
-    Movie,
     Music,
     Podcast,
+    PodcastPlay,
     Track,
     VideoPlay,
 )
+from app.services.identity_watches import include_episode_addresses
 
 READING_MODELS = {
     MediaTypes.BOOK.value: Book,
@@ -108,21 +115,26 @@ class HistoryRangePrefetch:
         on_window = _on_window(win_start, win_end)
         self.episodes_by_day = {}
         self.episode_titles = {}
+        self.episode_bound_items = {}
         self.movies_by_day = {}
+        self.movie_bound_items = {}
         self.movie_play_map = {}
         self.reading_by_day = {}
         self.anime_by_day = {}
         self.anime_watches = {}
+        self.anime_bound_items = {}
         self.music_by_day = {}
         self.podcasts_by_day = {}
         self.videos_by_day = {}
         self.games_by_day = {}
         self.boardgames_by_day = {}
+        self.listening_by_day = {}
+        self.book_pages_by_day = {}
 
         if self._wants(MediaTypes.EPISODE.value):
             self._load_episodes(on_window)
         if self._wants(MediaTypes.MOVIE.value):
-            self._load_movies(on_window)
+            self._load_movies()
         for media_type, model in READING_MODELS.items():
             if self._wants(media_type):
                 rows = (
@@ -134,6 +146,8 @@ class HistoryRangePrefetch:
                 self.reading_by_day[media_type] = self._bucket(
                     rows, lambda r: r.end_date or r.start_date,
                 )
+        if self._wants(MediaTypes.BOOK.value):
+            self._load_book_activity()
         if self._wants(MediaTypes.ANIME.value):
             self._load_anime(on_window)
         if self._wants(MediaTypes.MUSIC.value):
@@ -145,14 +159,59 @@ class HistoryRangePrefetch:
                 VideoPlay.objects.filter(
                     video__user=user, end_date__gte=win_start, end_date__lt=win_end,
                 )
-                .select_related("video__item")
+                .select_related("video__item__video_game_tag")
                 .defer(*history_deferred_item_fields("video__item"))
             )
             self.videos_by_day = self._bucket(rows, lambda r: r.end_date)
         self._load_games()
 
-    def _load_episodes(self, on_window):
+    def _load_book_activity(self):
+        """Load listening sessions and page-change days for every book, once."""
+        user, win_start, win_end = self.user, self.win_start, self.win_end
+        sessions = (
+            BookListeningSession.objects.filter(
+                book__user=user, started_at__gte=win_start, started_at__lt=win_end,
+            )
+            .select_related("book__item")
+            .defer(*history_deferred_item_fields("book__item"))
+        )
+        self.listening_by_day = self._bucket(sessions, lambda s: s.started_at)
+
+        HistoricalBook = apps.get_model("app", "HistoricalBook")
+        changes = HistoricalBook.objects.filter(
+            id__in=Book.objects.filter(user=user).values("id"),
+            history_type="~",
+            history_date__gte=win_start,
+            history_date__lt=win_end,
+        ).values_list("id", "history_date")
+        ids_by_day = defaultdict(set)
+        for book_id, changed_at in changes:
+            day = _local_day(changed_at)
+            if day in self.days:
+                ids_by_day[day].add(book_id)
+        every_id = set().union(*ids_by_day.values())
+        if not every_id:
+            return
+        books = {
+            book.id: book
+            for book in Book.objects.filter(user=user, id__in=every_id)
+            .select_related("item")
+            .defer(*history_deferred_item_fields("item"))
+        }
         rows = list(
+            HistoricalBook.objects.filter(id__in=books, history_type__in=("+", "~"))
+            .order_by("id", "history_date", "history_id")
+            .values_list("id", "progress", "history_date"),
+        )
+        for day, ids in ids_by_day.items():
+            kept = sorted(book_id for book_id in ids if book_id in books)
+            self.book_pages_by_day[day] = (
+                [books[book_id] for book_id in kept],
+                [row for row in rows if row[0] in kept],
+            )
+
+    def _load_episodes(self, on_window):
+        queryset = (
             Episode.all_objects.filter(related_season__user=self.user)
             .filter(on_window)
             .select_related(
@@ -165,6 +224,8 @@ class HistoryRangePrefetch:
             )
             .order_by("-end_date", "-start_date")
         )
+        rows = list(include_episode_addresses(queryset))
+        self.episode_bound_items = history_bound_items(rows)
         self.episodes_by_day = self._bucket(rows, lambda r: r.end_date or r.start_date)
         keys = []
         for ep in rows:
@@ -209,22 +270,30 @@ class HistoryRangePrefetch:
             )
             self.episode_titles.setdefault(key, item.title)
 
-    def _load_movies(self, on_window):
-        base = (
-            Movie.objects.filter(user=self.user)
-            .filter(
-                models.Q(end_date__isnull=False) | models.Q(start_date__isnull=False),
-            )
-            .select_related("item")
-            .defer(*history_deferred_item_fields("item"))
+    def _load_movies(self):
+        base = history_movie_rows(self.user, details=True).filter(
+            models.Q(history_end__isnull=False) | models.Q(history_start__isnull=False)
         )
-        rows = list(base.filter(on_window).order_by("-end_date"))
-        self.movies_by_day = self._bucket(rows, lambda r: r.end_date or r.start_date)
-        if rows:
+        rows = list(
+            base.filter(
+                models.Q(history_end__gte=self.win_start, history_end__lt=self.win_end)
+                | models.Q(
+                    history_end__isnull=True,
+                    history_start__gte=self.win_start,
+                    history_start__lt=self.win_end,
+                )
+            ).order_by("-history_end")
+        )
+        self.movie_bound_items = history_bound_items(rows)
+        self.movies_by_day = self._bucket(
+            rows, lambda r: r.history_end or r.history_start
+        )
+        if legacy := [movie for movie in rows if not movie.history_play_id]:
             counts = (
                 base.filter(
-                    item__media_id__in={m.item.media_id for m in rows},
-                    item__source__in={m.item.source for m in rows},
+                    history_play_id__isnull=True,
+                    item__media_id__in={m.item.media_id for m in legacy},
+                    item__source__in={m.item.source for m in legacy},
                 )
                 .values("item__media_id", "item__source")
                 .annotate(play_count=models.Count("id"))
@@ -246,9 +315,8 @@ class HistoryRangePrefetch:
         )
         history_rows = list(history.values_list("id", "history_date", "end_date"))
         records = list(
-            Anime.objects.filter(user=self.user)
+            history_anime_rows(Anime.objects.filter(user=self.user))
             .filter(on_window | models.Q(id__in={row[0] for row in history_rows}))
-            .select_related("item")
             .defer(*history_deferred_item_fields("item")),
         )
         by_id = {record.id: record for record in records}
@@ -265,6 +333,7 @@ class HistoryRangePrefetch:
                         by_day[day][row_id] = by_id[row_id]
         self.anime_by_day = {day: list(rows.values()) for day, rows in by_day.items()}
         self.anime_watches = flat_anime_episode_watches(records)
+        self.anime_bound_items = history_bound_items(records)
 
     def _load_music(self):
         HistoricalMusic = apps.get_model("app", "HistoricalMusic")
@@ -279,19 +348,40 @@ class HistoryRangePrefetch:
         album_ids = {r["album_id"] for r in records if r["album_id"]}
         track_ids = {r["track_id"] for r in records if r["track_id"]}
         music_ids = {r["id"] for r in records if r["id"]}
-        self.album_map = {
-            a.id: a
-            for a in Album.objects.filter(id__in=album_ids).select_related("artist")
-        } if album_ids else {}
-        self.track_map = {
-            t.id: t for t in Track.objects.filter(id__in=track_ids)
-        } if track_ids else {}
+
         self.music_map = {
-            m.id: m
-            for m in Music.objects.filter(id__in=music_ids, user=self.user)
-            .select_related("item", "album", "track")
+            music.id: music
+            for music in Music.objects.filter(
+                id__in=music_ids, user=self.user
+            )
+            .select_related("item", "album", "album__artist", "track")
             .defer(*history_deferred_item_fields("item"))
         } if music_ids else {}
+
+        # Prefer current Music relationships over stale snapshots.
+        album_ids.update(
+            music.album_id
+            for music in self.music_map.values()
+            if music.album_id
+        )
+        track_ids.update(
+            music.track_id
+            for music in self.music_map.values()
+            if music.track_id
+        )
+
+        self.album_map = {
+            album.id: album
+            for album in Album.objects.filter(
+                id__in=album_ids
+            ).select_related("artist")
+        } if album_ids else {}
+
+        self.track_map = {
+            track.id: track
+            for track in Track.objects.filter(id__in=track_ids)
+        } if track_ids else {}
+
         self.track_durations = {}
         self.album_scores = {}
         if album_ids:
@@ -312,15 +402,15 @@ class HistoryRangePrefetch:
                     self.album_scores[tracker["album_id"]] = tracker["score"]
 
     def _load_podcasts(self):
-        HistoricalPodcast = apps.get_model("app", "HistoricalPodcast")
-        owned = models.Q(history_user=self.user) | models.Q(history_user__isnull=True)
         records = list(
-            HistoricalPodcast.objects.filter(
-                owned, end_date__gte=self.win_start, end_date__lt=self.win_end,
-            ).values_list("id", "start_date", "end_date", "history_id", named=True),
+            PodcastPlay.objects.filter(
+                podcast__user=self.user,
+                end_date__gte=self.win_start,
+                end_date__lt=self.win_end,
+            ).values_list("podcast_id", "start_date", "end_date", "id", named=True),
         )
         self.podcasts_by_day = self._bucket(records, lambda r: r.end_date)
-        ids = list({r.id for r in records})
+        ids = list({r.podcast_id for r in records})
         self.podcast_lookup = {}
         self.podcast_counts = {}
         if ids:
@@ -331,12 +421,11 @@ class HistoryRangePrefetch:
                 .defer(*history_deferred_item_fields("item"))
             }
             self.podcast_counts = {
-                row["id"]: row["play_count"]
-                for row in HistoricalPodcast.objects.filter(
-                    id__in=ids, end_date__isnull=False,
+                row["podcast_id"]: row["play_count"]
+                for row in PodcastPlay.objects.filter(
+                    podcast_id__in=ids, end_date__isnull=False,
                 )
-                .filter(owned)
-                .values("id")
+                .values("podcast_id")
                 .annotate(play_count=models.Count("id"))
             }
 
@@ -394,6 +483,14 @@ class HistoryRangePrefetch:
     def reading(self, media_type, day):
         """Rows for ``day``."""
         return self.reading_by_day.get(media_type, {}).get(day, [])
+
+    def listening_sessions(self, day):
+        """Audiobook listening sessions that started on ``day``."""
+        return self.listening_by_day.get(day, [])
+
+    def book_pages(self, day):
+        """``(books, change rows)`` for page-based books whose progress rose on ``day``."""
+        return self.book_pages_by_day.get(day, ([], []))
 
     def anime(self, day):
         """Rows for ``day``."""

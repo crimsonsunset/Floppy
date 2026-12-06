@@ -9,7 +9,8 @@ import requests
 from django.apps import apps
 from django.conf import settings
 from django.contrib import messages
-from django.http import HttpResponse, HttpResponseBadRequest
+from django.db.models import prefetch_related_objects
+from django.http import Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse
@@ -20,9 +21,11 @@ from django.views.decorators.http import require_GET, require_POST
 
 from app import cache_utils, fork_services_episode, helpers, history_cache
 from app.activity_builders import _build_detail_activity_state
+from app.card_events import card_update_event
 from app.discover import tab_cache as discover_tab_cache
 from app.forms import EpisodeForm, get_form_class
 from app.history_processor import USER_EDIT_REASON
+from app.identity_track_forms import save_addressed_form, track_identity
 from app.models import (
     TV,
     BasicMedia,
@@ -30,6 +33,7 @@ from app.models import (
     Episode,
     Item,
     MediaTypes,
+    MoviePlay,
     RewatchAlreadyCompleteError,
     Season,
     Sources,
@@ -44,6 +48,11 @@ from app.services.episode_coordinates import (
     cleanup_episode_history_for_route,
     resolve_episode_coordinate,
 )
+from app.services.identity_watches import (
+    episode_row_addresses,
+    episode_row_watch_summaries,
+)
+from app.services.sync_lock import state_transaction
 from app.services.tracking_hydration import ensure_item_metadata
 from app.templatetags.app_tags import media_url
 from app.track_modal_views import (
@@ -54,6 +63,33 @@ from integrations.state.ratings import rating_edit
 logger = logging.getLogger(__name__)
 
 DETAILS_ROUTE_MIN_SEGMENTS = 2  # "details", "<source>", ... in the URL path
+
+
+def _prefetch_show_trees(shows):
+    """Load each show's seasons, episodes and calendar once for the response.
+
+    The save response reads progress, next episode and watch dates from every
+    season, several times over. Unprefetched, each read reloads all of the
+    show's episodes, which on a long show cost more than the save itself. This
+    is the detail page's prefetch; anything already loaded is left as it is.
+    """
+    shows = [show for show in shows if isinstance(show, TV)]
+    if shows:
+        lookups = BasicMedia.objects._apply_prefetch_related(
+            TV.objects.none(), MediaTypes.TV.value,
+        )._prefetch_related_lookups
+        prefetch_related_objects(shows, *lookups)
+
+
+def _posted_movie_play(request):
+    value = request.POST.get("movie_play_id")
+    if not value:
+        return None
+    tracker = request.POST.get("instance_id") or ""
+    if request.POST.get("media_type") != "movie" or not value.isdecimal() or not tracker.isdecimal():
+        raise Http404
+    return get_object_or_404(MoviePlay.objects.select_related("movie__item"), pk=value, movie_id=tracker,
+        movie__user=request.user, movie__item__source=request.POST.get("source"),movie__item__media_id=request.POST.get("media_id"))
 
 
 @require_POST
@@ -67,6 +103,7 @@ def media_save(request):
     library_media_type = request.POST.get("library_media_type") or None
     season_number = request.POST.get("season_number")
     instance_id = request.POST.get("instance_id")
+    movie_play = _posted_movie_play(request)
     tracking_media_type = metadata_resolution.get_tracking_media_type(
         media_type,
         source=source,
@@ -200,7 +237,16 @@ def media_save(request):
                 except (ValueError, TypeError):
                     pass
 
-    if instance_id:
+    addressed = None
+    if not instance_id:
+        addressed = track_identity(
+            request, request.GET.get("next") or request.POST.get("return_url"),
+            source, tracking_media_type, media_id, season_number,
+        )
+    if addressed and addressed.item_id:
+        model = apps.get_model("app", tracking_media_type)
+        instance = model(item=addressed.item, user=request.user)
+    elif instance_id:
         instance = BasicMedia.objects.get_media(
             request.user,
             media_type,
@@ -298,7 +344,14 @@ def media_save(request):
     with boundary("media_save_validate"):
         valid = form.is_valid()
     if valid:
-        if isinstance(instance, (Season, TV)):
+        if response := save_addressed_form(request, form, addressed):
+            return response
+        if movie_play is not None:
+            with state_transaction(request.user.pk):
+                movie_play = _posted_movie_play(request)
+                instance.set_play_date(movie_play, form.cleaned_data.get("end_date"))
+                media = form.save()
+        elif isinstance(instance, (Season, TV)):
             media = form.save(commit=False)
             media._pending_end_date = form.cleaned_data.get("end_date")
             # Recorded in history so an automatic change can be told apart
@@ -370,6 +423,7 @@ def media_save(request):
             else media.item.title
         ) or "item"
         if is_htmx:
+            _prefetch_show_trees([media])
             fragment_context = (
                 f"{action_verb.lower()} save media_type={media_type} "
                 f"source={source} media_id={media_id} "
@@ -383,9 +437,12 @@ def media_save(request):
             # raised again anyway.
             response = render(
                 request,
-                "app/components/detail_track_action.html",
+                "app/components/detail_track_split.html"
+                if media_type == MediaTypes.BOARDGAME.value
+                else "app/components/detail_track_action.html",
                 {
                     "media": media.item,
+                    "media_type": media_type,
                     "current_instance": media,
                     "return_url": return_url,
                     "track_action_update": True,
@@ -401,6 +458,7 @@ def media_save(request):
                         "item",
                     ),
                 )
+                _prefetch_show_trees(user_medias)
                 play_stats, activity_subtitle = _build_detail_activity_state(
                     media_type,
                     {"max_progress": getattr(media, "max_progress", None)},
@@ -541,6 +599,11 @@ def media_save(request):
             }
             if home_row_id and instance_id and old_status != media.status:
                 htmx_trigger["refreshHomeRow"] = {"rowId": int(home_row_id)}
+            htmx_trigger["floppyCardUpdate"] = card_update_event(
+                media.item,
+                media,
+                request.user,
+            )
             response["HX-Trigger"] = json.dumps(
                 htmx_trigger,
             )
@@ -590,9 +653,12 @@ def media_save(request):
                 )
             response = render(
                 request,
-                "app/components/detail_track_action.html",
+                "app/components/detail_track_split.html"
+                if media_type == MediaTypes.BOARDGAME.value and shown_instance.pk
+                else "app/components/detail_track_action.html",
                 {
                     "media": media.item,
+                    "media_type": media_type,
                     "current_instance": shown_instance,
                     "return_url": return_url,
                     "track_open": "edit" if instance_id else "create",
@@ -624,6 +690,14 @@ def media_delete(request):
     """Delete media data from the database."""
     instance_id = request.POST["instance_id"]
     media_type = request.POST["media_type"]
+    if request.POST.get("movie_play_id"):
+        with state_transaction(request.user.pk):
+            play = _posted_movie_play(request)
+            play.movie.remove_play(play)
+        redirect_response = helpers.redirect_back(request)
+        if request.headers.get("HX-Request"):
+            return HttpResponse(status=204, headers={"HX-Redirect": redirect_response.url})
+        return redirect_response
     discover_tab_cache.mark_active_from_request(
         request,
         fallback_media_type=media_type,
@@ -649,8 +723,10 @@ def media_delete(request):
             "HX-Request",
         ):
             related_season._sync_status_after_episode_change()
-            cache_utils.clear_time_left_cache_for_user(related_season.user_id)
-            cache_utils.clear_media_list_cache_for_user(related_season.user_id)
+            cache_utils.clear_library_view_caches(
+                related_season.user_id,
+                media_types=(MediaTypes.EPISODE.value,),
+            )
             history_day_key = history_cache.history_day_key(
                 end_date or start_date or created_at,
             )
@@ -797,9 +873,9 @@ def media_rewatch(request):
         except RewatchAlreadyCompleteError as error:
             # htmx doesn't swap a non-2xx response, so without an explicit
             # trigger the button click would just silently do nothing.
-            response = HttpResponseBadRequest(str(error))
+            response = HttpResponseBadRequest(error.message)
             response["HX-Trigger"] = json.dumps(
-                {"showToast": {"message": str(error), "type": "error"}},
+                {"showToast": {"message": error.message, "type": "error"}},
             )
             return response
         if skipped_seasons:
@@ -818,13 +894,13 @@ def media_rewatch(request):
             messages.warning(
                 request,
                 gettext(
-                    "%(value_1)s %(value_2)s already fully watched from that date — left as is."
+                    "%(value_1)s %(value_2)s already fully watched from that date. Left as is."
                 )
                 % {"value_1": gettext(season_word), "value_2": skipped_list},
             )
         logger.info("Rewatch of %s started, from %s.", media, started_at)
 
-    cache_utils.clear_media_list_cache_for_user(request.user.id)
+    cache_utils.clear_library_view_caches(request.user.id, media_types=(media_type,))
 
     redirect_response = helpers.redirect_back(request)
     if request.headers.get("HX-Request"):
@@ -1050,6 +1126,9 @@ def _write_episode_save_oob(
         # Season-progress spans only exist on the season page — nothing to target here.
         return
 
+    if not related_season.rewatch_started_at:
+        items = episode_row_addresses(Item.objects.filter(pk=episode.item_id), request.user)
+        episode.watch_summary = episode_row_watch_summaries(request.user, items).get(episode.item_id)
     for target_suffix in ("", "-list"):
         response.write(
             render_to_string(
@@ -1144,6 +1223,12 @@ def episode_save(request):
         logger.warning("Episode form validation failed fields=%s", sorted(form.errors))
         return HttpResponseBadRequest("Invalid form data")
 
+    if not episode_instance:
+        addressed = track_identity(
+            request, next_path, source, "episode", media_id, season_number, episode_number
+        )
+        if response := save_addressed_form(request, form, addressed):
+            return response
     if episode_instance:
         related_season = episode_instance.related_season
         episode = form.save(commit=False)
@@ -1189,14 +1274,16 @@ def episode_save(request):
                 notes=form.cleaned_data.get("notes") or "",
             )
         except fork_services_episode.EpisodeWatchConflictError as error:
-            return HttpResponse(str(error), status=409)
+            return HttpResponse(error.code, status=409)
         episode = result.episode
     if episode_instance and hasattr(related_season, "_episode_stats_cache"):
         delattr(related_season, "_episode_stats_cache")
     if episode_instance:
         related_season._sync_status_after_episode_change()
-        cache_utils.clear_time_left_cache_for_user(related_season.user_id)
-        cache_utils.clear_media_list_cache_for_user(related_season.user_id)
+        cache_utils.clear_library_view_caches(
+            related_season.user_id,
+            media_types=(MediaTypes.EPISODE.value,),
+        )
 
     if request.headers.get("HX-Request"):
         episode_history = list(
@@ -1391,6 +1478,11 @@ def episode_history_poll(request, season_id):
     )
 
     response = HttpResponse()
+    recent_item_ids = list(recent_item_ids)
+    summaries = {}
+    if recent_item_ids and not related_season.rewatch_started_at:
+        items = episode_row_addresses(Item.objects.filter(pk__in=recent_item_ids), request.user)
+        summaries = episode_row_watch_summaries(request.user, items)
     for item_id in recent_item_ids:
         episode_history = list(
             Episode.objects.filter(related_season=related_season, item_id=item_id)
@@ -1402,6 +1494,7 @@ def episode_history_poll(request, season_id):
 
         episode = episode_history[0]
         episode.history = episode_history
+        episode.watch_summary = summaries.get(item_id)
         episode.collection_entry = (
             CollectionEntry.objects.filter(
                 item_id=item_id,

@@ -62,6 +62,7 @@ from app.models import (
 from app.providers import services, tmdb
 from app.services import game_lengths as game_length_services
 from app.services.metadata_resolution import AnimeTMDBIdentity, MetadataResolutionResult
+from app.tests.card_props import card_models
 from events.calendar.helpers import date_parser
 from integrations.models import PlexAccount
 from lists.models import CustomList, CustomListItem
@@ -82,6 +83,14 @@ def _record_sleep_threads(mock_sleep):
 
 
 class MediaDetailsViewTests(TestCase):
+
+    @staticmethod
+    def _card_titles(response):
+        """Return every title and title link the page's cards show."""
+        models = card_models(response.content)
+        return {m["title"] for m in models} | {
+            link["label"] for m in models for link in m["titleLinks"]
+        }
     """Test the media details views."""
 
     def setUp(self):
@@ -236,6 +245,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -509,7 +519,7 @@ class MediaDetailsViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         mock_graph.assert_not_called()
 
-        response = self.client.get(url)
+        response = self.client.get(url, follow=True)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(mock_graph.call_count, 3)
 
@@ -771,6 +781,8 @@ class MediaDetailsViewTests(TestCase):
         # Movies and TV reserve the hero up front so the page does not jump
         # when the carousel fragment brings the backdrop.
         self.assertIn('class="detail-carousel-grid detail-hero-pending"', content)
+        self.assertIn('hx-trigger="load"', content)
+        self.assertIn("detail-hero-waiting", content)
         self.assertIn("detail-carousel-grid__title", content)
         self.assertIn("detail-carousel-grid__actions", content)
         self.assertIn('<p class="detail-mobile-meta md:hidden">2020 · 2h 6min</p>', content)
@@ -850,7 +862,7 @@ class MediaDetailsViewTests(TestCase):
         self.assertIn('src="https://x/logo.png"', content)
         self.assertEqual(content.count('id="detail-carousel-logo-slot"'), 1)
         self.assertNotIn('hx-trigger="load delay:100ms"', content)
-        self.assertNotIn("detail-hero-pending", content)
+        self.assertNotIn('class="detail-carousel-grid detail-hero-pending"', content)
         gallery.assert_not_called()
 
     @patch("app.providers.services.get_media_metadata")
@@ -964,6 +976,8 @@ class MediaDetailsViewTests(TestCase):
             ),
         )
         self.assertContains(response, 'x-data="{ trackOpen: false }"', count=2)
+        self.assertContains(response, "data-detail-children-root")
+        self.assertContains(response, "data-detail-children-legacy")
         self.assertContains(
             response,
             'class="fixed inset-0 bg-black/50 flex items-center justify-center z-50"',
@@ -1070,6 +1084,71 @@ class MediaDetailsViewTests(TestCase):
         self.assertContains(response, "No collection data available")
 
     @patch("app.providers.services.get_media_metadata")
+    def test_related_sections_and_steam_dlcs_render_shared_island(
+        self, mock_get_metadata
+    ):
+        mock_get_metadata.return_value = {
+            "media_id": "100",
+            "title": "Test Game",
+            "media_type": MediaTypes.GAME.value,
+            "source": Sources.IGDB.value,
+            "image": "http://example.com/game.jpg",
+            "synopsis": "Test game",
+            "details": {},
+            "related": {
+                "dlcs": [
+                    {
+                        "media_id": "101",
+                        "title": "Test DLC",
+                        "media_type": MediaTypes.GAME.value,
+                        "source": Sources.IGDB.value,
+                        "image": "http://example.com/dlc.jpg",
+                    }
+                ],
+                "standalone_expansions": [
+                    {
+                        "media_id": "102",
+                        "title": "Test Expansion",
+                        "media_type": MediaTypes.GAME.value,
+                        "source": Sources.IGDB.value,
+                        "image": "http://example.com/expansion.jpg",
+                    }
+                ],
+            },
+            "steam_dlcs": [
+                {
+                    "title": "Steam DLC",
+                    "image": "http://example.com/steam.jpg",
+                    "url": "https://store.steampowered.com/app/1/",
+                }
+            ],
+            "cast": [],
+            "crew": [],
+        }
+
+        response = self.client.get(
+            reverse(
+                "media_details",
+                kwargs={
+                    "source": Sources.IGDB.value,
+                    "media_type": MediaTypes.GAME.value,
+                    "media_id": "100",
+                    "title": "test-game",
+                },
+            ),
+            {"fragment": "secondary"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn("data-detail-related-root", content)
+        self.assertIn(">DLCs</h2>", content)
+        self.assertIn(">Standalone Expansions</h2>", content)
+        self.assertIn('"steamDlcs"', content)
+        self.assertIn("https://store.steampowered.com/app/1/", content)
+        self.assertIn('"title": "Test DLC"', content)
+
+    @patch("app.providers.services.get_media_metadata")
     def test_media_details_related_sections_use_mobile_card_grid_preferences(
         self, mock_get_metadata
     ):
@@ -1128,11 +1207,9 @@ class MediaDetailsViewTests(TestCase):
         self.assertIn(
             'class="detail-secondary-layout flex flex-col md:flex-row gap-6 md:gap-10"', content
         )
-        self.assertIn('class="detail-media-grid"', content)
-        self.assertIn("window.matchMedia('(max-width: 768px)').matches", content)
-        self.assertIn(
-            "document.body.dataset.mobileGrid === 'comfortable' ? 4 : 6", content
-        )
+        # Seasons render as the shared scrollable rail, not the old detail grid.
+        self.assertIn('data-home-row-wrapper="true"', content)
+        self.assertIn("home-row-card", content)
         self.assertIn(
             'class="detail-secondary-sidebar w-full md:w-1/4 md:max-w-[250px] mx-auto lg:mx-0 flex flex-col"', content
         )
@@ -1144,10 +1221,6 @@ class MediaDetailsViewTests(TestCase):
         self.assertLess(
             content.index('class="detail-secondary-sidebar w-full md:w-1/4 md:max-w-[250px] mx-auto lg:mx-0 flex flex-col"'),
             content.index('class="w-full md:w-3/4"'),
-        )
-        self.assertIn(
-            'class="mt-4 inline-flex text-sm font-medium text-[var(--color-link)] hover:text-[var(--color-link-hover)] focus:outline-none transition-colors cursor-pointer md:hidden"',
-            content,
         )
 
     @patch("app.providers.services.get_media_metadata")
@@ -1437,12 +1510,11 @@ class MediaDetailsViewTests(TestCase):
         self.assertContains(
             detail_response, 'hx-trigger="load delay:500ms, every 5s"'
         )
+        # React draws the album cards from these props, so a loaded cover is the album's image.
+        self.assertContains(detail_response, "data-music-albums-root", html=False)
         self.assertContains(
-            detail_response,
-            f'id="album-cover-{scored_album.id}"',
-            html=False,
+            detail_response, '"image": "http://example.com/scored-album.jpg"', html=False
         )
-        self.assertContains(detail_response, "hx-preserve", html=False)
 
         with patch("app.tasks.prefetch_album_covers_batch.delay") as mock_delay:
             refresh_response = self.client.get(
@@ -1453,11 +1525,8 @@ class MediaDetailsViewTests(TestCase):
         mock_delay.assert_called_once_with([artist.id], limit_per_artist=None)
         self.assertContains(refresh_response, "7.5")
         self.assertContains(
-            refresh_response,
-            f'id="album-cover-{scored_album.id}"',
-            html=False,
+            refresh_response, '"image": "http://example.com/scored-album.jpg"', html=False
         )
-        self.assertContains(refresh_response, "hx-preserve", html=False)
         self.assertContains(refresh_response, "Refreshing cover art")
         self.assertContains(refresh_response, 'hx-trigger="every 5s"')
         self.assertNotContains(refresh_response, "load delay")
@@ -1837,6 +1906,7 @@ class MediaDetailsViewTests(TestCase):
         _mock_is_incomplete_album,
         mock_get_release,
     ):
+        cache.clear()  # no repair cool-down left by an earlier test
         artist = Artist.objects.create(
             name="Brian Eno",
             musicbrainz_id="ff95eb47-41c4-4f7f-a104-cdc30f02e872",
@@ -1876,6 +1946,11 @@ class MediaDetailsViewTests(TestCase):
                 },
             ),
         )
+        # The page queued the repair (run inline by the test settings) and
+        # drew the credits it had; the next view shows the repaired ones.
+        self.assertEqual(response.status_code, 200)
+        mock_get_release.assert_called_once()
+        response = self.client.get(response.request["PATH_INFO"])
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Brian Eno</a> \u2014 ", html=False)
@@ -2571,7 +2646,7 @@ class MediaDetailsViewTests(TestCase):
         """Videos YouTube tags with the game show apart from playtime."""
         from django.utils import timezone
 
-        from app.models import Video, VideoGameTag
+        from app.models import Video, VideoGameTag, VideoPlay
 
         mock_get_metadata.return_value = {
             "media_id": "325609",
@@ -2601,12 +2676,16 @@ class MediaDetailsViewTests(TestCase):
             game_title="Dispatch",
             checked_at=timezone.now(),
         )
-        Video.objects.create(
+        video = Video.objects.create(
             item=video_item,
             user=self.user,
             status=Status.IN_PROGRESS.value,
             progress=1800,
             length_seconds=3600,
+        )
+        VideoPlay.objects.create(
+            video=video, external_id="watch", progress=1800,
+            end_date=timezone.now(), from_progress_report=True,
         )
 
         response = self.client.get(
@@ -2622,8 +2701,10 @@ class MediaDetailsViewTests(TestCase):
             {"fragment": "secondary"},
         )
 
-        self.assertContains(response, "Watched on YouTube")
-        self.assertEqual(response.context["youtube_watch"]["seconds"], 1800)
+        self.assertContains(response, "youtubeWatchUrl")
+        self.assertNotContains(response, "hoursLabel")
+        result = self.client.get(response.context["youtube_watch_url"], {"youtube_watch": "only"})
+        self.assertEqual(result.json()["youtube_watch"]["seconds"], 1800)
 
     @patch("app.providers.services.get_media_metadata")
     def test_media_details_notes_button_opens_notes_for_latest_entry(
@@ -2666,6 +2747,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         content = response.content.decode()
@@ -2758,6 +2840,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2780,6 +2863,8 @@ class MediaDetailsViewTests(TestCase):
             [
                 {
                     "title": "Genres",
+                    "title_label": "Genres",
+                    "tone": "violet",
                     "entries": [
                         {
                             "label": "Drama",
@@ -2795,6 +2880,8 @@ class MediaDetailsViewTests(TestCase):
                 },
                 {
                     "title": "Tags",
+                    "title_label": "Tags",
+                    "tone": "slate",
                     "entries": [
                         {
                             "label": "Prestige TV",
@@ -2842,6 +2929,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2855,6 +2943,8 @@ class MediaDetailsViewTests(TestCase):
             [
                 {
                     "title": "Genres",
+                    "title_label": "Genres",
+                    "tone": "violet",
                     "entries": [
                         {
                             "label": "Drama",
@@ -2870,6 +2960,8 @@ class MediaDetailsViewTests(TestCase):
                 },
                 {
                     "title": "Tags",
+                    "title_label": "Tags",
+                    "tone": "slate",
                     "entries": [],
                     "empty_label": "Click to add tags",
                 },
@@ -2986,6 +3078,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -3019,6 +3112,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -3056,6 +3150,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -3068,6 +3163,15 @@ class MediaDetailsViewTests(TestCase):
         self.assertEqual(
             {entry["label"] for entry in external_section["entries"]},
             {"Letterboxd", "IMDb", "TVDB", "Wikidata"},
+        )
+        guides_section = next(
+            section
+            for section in response.context["detail_link_sections"]
+            if section["title"] == "Guides"
+        )
+        self.assertEqual(
+            [entry["label"] for entry in guides_section["entries"]],
+            ["IMDb Parent's Guide"],
         )
 
     @patch("app.providers.services.get_media_metadata")
@@ -3108,6 +3212,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -3500,6 +3605,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "sword-art-online",
                 },
             ),
+            follow=True,
         )
         fragment_response = self.client.get(
             reverse(
@@ -3512,6 +3618,7 @@ class MediaDetailsViewTests(TestCase):
                 },
             ),
             {"fragment": "secondary"},
+            follow=True,
         )
 
         self.assertEqual(shell_response.status_code, 200)
@@ -3566,6 +3673,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "sword-art-online",
                 },
             ),
+            follow=True,
         )
         fragment_response = self.client.get(
             reverse(
@@ -3578,6 +3686,7 @@ class MediaDetailsViewTests(TestCase):
                 },
             ),
             {"fragment": "secondary"},
+            follow=True,
         )
 
         self.assertEqual(shell_response.status_code, 200)
@@ -4194,6 +4303,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4236,6 +4346,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "no-trakt-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4274,6 +4385,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "imdb-rated-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4320,6 +4432,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "linked-ratings-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4369,6 +4482,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "unlinked-rating-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4405,6 +4519,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "no-imdb-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4497,6 +4612,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-tv-show",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4520,7 +4636,7 @@ class MediaDetailsViewTests(TestCase):
             poller.find_parent("template", attrs={"x-if": "graphOpen"}),
         )
 
-        fragment = self.client.get(fragment_url)
+        fragment = self.client.get(fragment_url, follow=True)
         self.assertEqual(fragment.status_code, 200)
         self.assertContains(fragment, "Series Graph")
         self.assertContains(fragment, "S1")
@@ -4708,6 +4824,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-tv-show",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4716,15 +4833,9 @@ class MediaDetailsViewTests(TestCase):
         self.assertContains(response, "2026-03-01 - 2026-03-12")
         self.assertContains(response, "1h 30min watched")
         self.assertIn('<div class="mb-3 md:mb-1 text-center md:text-start">', content)
-        self.assertIn(
-            'class="flex w-full items-center justify-center gap-0.5 whitespace-nowrap text-[13px] tracking-[-0.01em] @max-[26rem]:flex-col md:hidden group cursor-pointer hover:text-[var(--color-text)] hover:underline"',
-            content,
-        )
-        self.assertIn("1h 30min (1/8)", content)
-        self.assertIn(
-            'class="hidden w-full flex-wrap items-center justify-center gap-y-1 md:flex md:justify-start group cursor-pointer hover:text-[var(--color-text)] hover:underline"',
-            content,
-        )
+        self.assertIn("data-detail-activity-subtitle-root", content)
+        self.assertIn('data-dates="2026-03-01 - 2026-03-12"', content)
+        self.assertIn('data-duration="1h 30min watched"', content)
         self.assertNotContains(response, "Your History")
         self.assertNotContains(response, "FIRST PLAYED")
         self.assertNotContains(response, "LAST PLAYED")
@@ -4784,6 +4895,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -4874,6 +4986,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -5016,6 +5129,72 @@ class MediaDetailsViewTests(TestCase):
             "Progress: 5h 58min/16h 06min",
             "2026-03-01 - 2026-03-12",
         )
+
+    @patch("app.providers.services.get_media_metadata")
+    def test_audiobook_page_lists_formats_and_narrator(
+        self,
+        mock_get_metadata,
+    ):
+        """The Details card joins Book and Audiobook and shows the narrator."""
+        mock_get_metadata.return_value = {
+            "media_id": "abs-2",
+            "title": "Project Hail Mary",
+            "media_type": MediaTypes.BOOK.value,
+            "source": Sources.AUDIOBOOKSHELF.value,
+            "image": "http://example.com/cover.jpg",
+            "max_progress": 966,
+            "details": {
+                "format": "audiobook",
+                "author": ["Andy Weir"],
+                "narrator": ["Ray Porter"],
+            },
+            "related": {},
+        }
+        ebook = Item.objects.create(
+            media_id="OL-phm",
+            source=Sources.OPENLIBRARY.value,
+            media_type=MediaTypes.BOOK.value,
+            title="Project Hail Mary",
+            authors=["Andy Weir"],
+        )
+        audio = Item.objects.create(
+            media_id="abs-2",
+            source=Sources.AUDIOBOOKSHELF.value,
+            media_type=MediaTypes.BOOK.value,
+            title="Project Hail Mary",
+            authors=["Andy Weir"],
+            format="audiobook",
+            narrators=["Ray Porter"],
+        )
+        Book.objects.create(item=ebook, user=self.user, status=Status.PLANNING.value)
+        Book.objects.create(
+            item=audio, user=self.user, status=Status.IN_PROGRESS.value, progress=10,
+        )
+        response = self.client.get(
+            reverse(
+                "media_details",
+                kwargs={
+                    "source": Sources.AUDIOBOOKSHELF.value,
+                    "media_type": MediaTypes.BOOK.value,
+                    "media_id": "abs-2",
+                    "title": "project-hail-mary",
+                },
+            ),
+            {"fragment": "secondary"},
+        )
+
+        soup = BeautifulSoup(response.content, "html.parser")
+        facts = {
+            fact.h3.get_text(strip=True): fact
+            for fact in soup.select(".detail-sidebar-fact")
+            if fact.h3
+        }
+        self.assertEqual(
+            facts["Format"].p.get_text(" ", strip=True).replace(" ,", ","),
+            "Book, Audiobook",
+        )
+        self.assertIn("OL-phm", facts["Format"].a["href"])
+        self.assertEqual(facts["Narrator"].get_text(" ", strip=True), "Narrator Ray Porter")
 
     @patch("app.providers.services.get_media_metadata")
     def test_game_media_details_renders_activity_subtitle_without_stats_cards(
@@ -5369,6 +5548,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -5419,6 +5599,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -5469,6 +5650,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -5517,6 +5699,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "test-movie",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -5691,6 +5874,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "frieren",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -6425,6 +6609,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "frieren-beyond-journeys-end",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -6474,35 +6659,12 @@ class MediaDetailsViewTests(TestCase):
         self,
         mock_get_metadata,
     ):
-        """Switching a tracked item to Custom should snapshot the displayed metadata."""
         item = Item.objects.create(
-            media_id="603",
-            source=Sources.TMDB.value,
-            media_type=MediaTypes.MOVIE.value,
-            title="The Matrix",
-            image="https://example.com/provider-matrix.jpg",
+            media_id="603", source=Sources.TMDB.value, media_type=MediaTypes.MOVIE.value,
+            title="The Matrix", image="https://example.com/provider-matrix.jpg",
+            synopsis="Original shared synopsis.", genres=["Action", "Sci-Fi"], runtime="2h 16min",
         )
-        mock_get_metadata.return_value = {
-            "media_id": "603",
-            "source": Sources.TMDB.value,
-            "media_type": MediaTypes.MOVIE.value,
-            "title": "The Matrix",
-            "original_title": "The Matrix",
-            "localized_title": "The Matrix",
-            "image": "https://example.com/provider-matrix.jpg",
-            "synopsis": "A computer hacker learns the truth.",
-            "genres": ["Action", "Sci-Fi"],
-            "max_progress": 1,
-            "details": {
-                "release_date": "1999-03-31",
-                "runtime": "2h 16min",
-                "status": "Released",
-                "studios": ["Village Roadshow Pictures"],
-                "country": "United States of America",
-                "languages": ["English"],
-            },
-            "related": {},
-        }
+        mock_get_metadata.side_effect = AssertionError("Custom must not fetch a viewer's display values")
 
         response = self.client.post(
             reverse(
@@ -6525,21 +6687,16 @@ class MediaDetailsViewTests(TestCase):
         self.assertEqual(item.title, "The Matrix")
         self.assertEqual(item.genres, ["Action", "Sci-Fi"])
         self.assertEqual(item.runtime, "2h 16min")
-        self.assertEqual(item.runtime_minutes, 136)
-        self.assertEqual(
-            item.release_datetime.date().isoformat(),
-            "1999-03-31",
-        )
+        self.assertIsNone(item.release_datetime)
+        self.assertEqual(item.manual_metadata["synopsis"], "Original shared synopsis.")
+        mock_get_metadata.assert_not_called()
         self.assertEqual(item.manual_metadata["title"], "The Matrix")
         self.assertEqual(
             item.manual_metadata["image"],
             "https://example.com/provider-matrix.jpg",
         )
         self.assertEqual(item.manual_metadata["genres"], ["Action", "Sci-Fi"])
-        self.assertEqual(
-            item.manual_metadata["details"]["release_date"],
-            "1999-03-31",
-        )
+        self.assertNotIn("release_date", item.manual_metadata["details"])
 
     @patch("app.views.services.get_media_metadata")
     def test_update_metadata_provider_preference_redirects_to_normalized_return_url(
@@ -6947,6 +7104,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "sword-art-online",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -7884,6 +8042,77 @@ class MediaDetailsViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
 
+    @patch("app.views.tmdb.episode")
+    @patch("app.providers.services.get_media_metadata")
+    @patch("app.providers.tmdb.process_episodes")
+    def test_episode_details_score_chips_link_to_source_pages(
+        self,
+        mock_process_episodes,
+        mock_get_metadata,
+        mock_episode,
+    ):
+        """The TMDB and IMDb score pills link to the episode's page on each site."""
+        episode = Item.objects.create(
+            media_id="1668",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.EPISODE.value,
+            title="Pilot",
+            season_number=1,
+            episode_number=1,
+            imdb_rating=8.2,
+            imdb_rating_count=1355,
+            provider_external_ids={"imdb_id": "tt0903747"},
+            imdb_rating_tconst="tt2306295",
+            imdb_rating_match="position",
+        )
+        mock_get_metadata.side_effect = lambda *_args, **_kwargs: {
+            "title": "Test TV Show",
+            "media_id": "1668",
+            "source": Sources.TMDB.value,
+            "media_type": MediaTypes.TV.value,
+            "image": "http://example.com/image.jpg",
+            "season/1": {
+                "title": "Season 1",
+                "season_title": "Season 1",
+                "media_id": "1668",
+                "media_type": MediaTypes.SEASON.value,
+                "source": Sources.TMDB.value,
+                "image": "http://example.com/season.jpg",
+                "episodes": [],
+            },
+        }
+        mock_process_episodes.return_value = []
+        mock_episode.return_value = {"score": 7.1, "score_count": 15}
+
+        url = reverse(
+            "episode_details",
+            kwargs={
+                "source": Sources.TMDB.value,
+                "media_id": "1668",
+                "title": "test-tv-show",
+                "season_number": 1,
+                "episode_number": 1,
+            },
+        )
+        response = self.client.get(url, follow=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            'href="https://www.themoviedb.org/tv/1668/season/1/episode/1"',
+        )
+        self.assertContains(
+            response,
+            'href="https://www.imdb.com/title/tt2306295/"',
+        )
+        self.assertNotContains(response, 'href="https://www.imdb.com/title/tt0903747/"')
+
+        episode.imdb_rating_tconst = None
+        episode.save(update_fields=["imdb_rating_tconst"])
+        historical = self.client.get(url, follow=True)
+        self.assertContains(historical, "8.2")
+        self.assertNotContains(historical, 'href="https://www.imdb.com/title/')
+
     @patch("app.views.tmdb.episode", return_value={})
     @patch("app.providers.services.get_media_metadata")
     @patch("app.providers.tmdb.process_episodes")
@@ -7965,6 +8194,67 @@ class MediaDetailsViewTests(TestCase):
     @patch("app.views.tmdb.episode")
     @patch("app.providers.services.get_media_metadata")
     @patch("app.providers.tmdb.process_episodes")
+    def test_episode_details_links_credits_to_the_person_page(
+        self,
+        mock_process_episodes,
+        mock_get_metadata,
+        mock_episode,
+    ):
+        """Episode credits render without a `media` context and link by source (#1953)."""
+        mock_get_metadata.return_value = {
+            "title": "Angel",
+            "media_id": "2426",
+            "source": Sources.TMDB.value,
+            "media_type": MediaTypes.TV.value,
+            "season/4": {"episodes": [{"episode_number": 9}]},
+        }
+        mock_process_episodes.return_value = [
+            {
+                "media_id": "2426",
+                "source": Sources.TMDB.value,
+                "media_type": MediaTypes.EPISODE.value,
+                "season_number": 4,
+                "episode_number": 9,
+                "title": "Long Day's Journey",
+                "watched": False,
+            },
+        ]
+        mock_episode.return_value = {
+            "cast": [
+                {"person_id": "159320", "name": "Andy Hallett", "role": "Lorne"},
+            ],
+            "crew": [],
+        }
+
+        response = self.client.get(
+            reverse(
+                "episode_details",
+                kwargs={
+                    "source": Sources.TMDB.value,
+                    "media_id": "2426",
+                    "title": "angel",
+                    "season_number": 4,
+                    "episode_number": 9,
+                },
+            ),
+        )
+
+        person_url = reverse(
+            "person_detail",
+            kwargs={
+                "source": Sources.TMDB.value,
+                "person_id": "159320",
+                "name": "andy-hallett",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        # The server cards shown before React mounts link from the same props
+        # the island receives; the props JSON alone would not match href="...".
+        self.assertContains(response, f'href="{person_url}"')
+
+    @patch("app.views.tmdb.episode")
+    @patch("app.providers.services.get_media_metadata")
+    @patch("app.providers.tmdb.process_episodes")
     def test_episode_details_honors_metadata_language(
         self,
         mock_process_episodes,
@@ -8019,8 +8309,8 @@ class MediaDetailsViewTests(TestCase):
         mock_episode.return_value = {
             "episode_title": "Che i giochi abbiano inizio",
             "title": "Those About to Die",
-            "cast": [],
-            "crew": [],
+            "cast": [{"person_id": "1308445", "name": "Carrie Coon", "role": "Lead"}],
+            "crew": [{"person_id": "123", "name": "Example Director", "department": "Directing"}],
         }
 
         response = self.client.get(
@@ -8042,6 +8332,8 @@ class MediaDetailsViewTests(TestCase):
             "Che i giochi abbiano inizio",
         )
         self.assertContains(response, "Finale di stagione in italiano.")
+        self.assertContains(response, "/person/tmdb/1308445/carrie-coon")
+        self.assertContains(response, "/person/tmdb/123/example-director")
 
         mock_get_metadata.assert_called()
         _args, kwargs = mock_get_metadata.call_args
@@ -8140,6 +8432,7 @@ class MediaDetailsViewTests(TestCase):
                 },
             ),
             {"public_view": "1", "public_list": public_list.public_reference},
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -9263,6 +9556,7 @@ class MediaDetailsViewTests(TestCase):
                     "season_number": 1,
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -9520,6 +9814,7 @@ class MediaDetailsViewTests(TestCase):
                     "season_number": 1,
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -10491,8 +10786,9 @@ class MediaDetailsViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["current_instance"].end_date, watched_special)
         self.assertEqual(response.context["current_instance"].progress, 12)
-        self.assertContains(response, 'title="Specials">Specials</a>', html=False)
-        self.assertContains(response, 'title="Season 1">Season 1</a>', html=False)
+        titles = self._card_titles(response)
+        self.assertIn("Specials", titles)
+        self.assertIn("Season 1", titles)
 
     @patch("app.providers.services.get_media_metadata")
     def test_anime_details_view_renders_named_season_card_titles(
@@ -10580,16 +10876,9 @@ class MediaDetailsViewTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(
-            response,
-            'title="Indigo League">Indigo League</a>',
-            html=False,
-        )
-        self.assertContains(
-            response,
-            'title="Orange Islands">Orange Islands</a>',
-            html=False,
-        )
+        titles = self._card_titles(response)
+        self.assertIn("Indigo League", titles)
+        self.assertIn("Orange Islands", titles)
 
     @patch("app.providers.services.get_media_metadata")
     def test_media_details_backfills_author_credits_and_renders_links(
@@ -11358,6 +11647,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "bridgerton",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -11732,6 +12022,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "bridgerton",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -11850,7 +12141,7 @@ class MediaDetailsViewTests(TestCase):
                 "title": "shared-runtime-show",
             },
         )
-        detail_response = self.client.get(detail_url)
+        detail_response = self.client.get(detail_url, follow=True)
 
         self.assertEqual(detail_response.status_code, 200)
         self.assertEqual(detail_response.context["media"]["details"]["runtime"], "25m")
@@ -11860,7 +12151,7 @@ class MediaDetailsViewTests(TestCase):
         self.assertEqual(detail_response.context["play_stats"]["total_minutes"], 110)
         self.assertContains(detail_response, "1h 50min watched")
         # The runtime stat card renders in the deferred secondary fragment.
-        fragment_response = self.client.get(detail_url, {"fragment": "secondary"})
+        fragment_response = self.client.get(detail_url, {"fragment": "secondary"}, follow=True)
         self.assertContains(fragment_response, "RUNTIME (1 SEASON)")
         self.assertContains(fragment_response, "2h 37min")
         self.assertNotContains(detail_response, "FIRST PLAYED")
@@ -11870,6 +12161,7 @@ class MediaDetailsViewTests(TestCase):
         list_response = self.client.get(
             reverse("medialist", args=[MediaTypes.TV.value])
             + "?layout=table&search=Shared+Runtime+Show",
+            follow=True,
         )
 
         self.assertEqual(list_response.status_code, 200)
@@ -11952,6 +12244,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -11995,6 +12288,7 @@ class MediaDetailsViewTests(TestCase):
                     "title": "the-godfather",
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -12336,6 +12630,7 @@ class MediaDetailsViewTests(TestCase):
                     "episode_number": 1,
                 },
             ),
+            follow=True,
         )
 
         self.assertEqual(response.status_code, 200)

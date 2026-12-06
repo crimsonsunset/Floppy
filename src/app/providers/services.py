@@ -29,6 +29,7 @@ from app.models import Item, MediaTypes, Sources, Video
 from app.providers import (
     bgg,
     comicvine,
+    credentials,
     gcd,
     googlebooks,
     gpodder,
@@ -45,7 +46,9 @@ from app.providers import (
     podcastindex,
     tmdb,
     tvdb,
+    vndb,
 )
+from app.services.metadata_observations import successful_provider_response
 
 logger = logging.getLogger(__name__)
 TRANSIENT_HTTP_STATUS_CODES = frozenset(
@@ -56,6 +59,10 @@ TRANSIENT_HTTP_STATUS_CODES = frozenset(
         requests.codes.gateway_timeout,
     },
 )
+# Comic Vine signals its quota with 420 ("Enhance Your Calm") rather than 429,
+# so it must use the same retry-and-cooldown path or one rate-limited lookup
+# aborts a whole import.
+RATE_LIMIT_STATUS_CODES = frozenset({420, requests.codes.too_many_requests})
 TRANSIENT_HTTP_MAX_RETRIES = 2
 RATE_LIMIT_MAX_RETRIES = 3
 # Retry-After is attacker-ish input from our perspective: providers occasionally
@@ -92,6 +99,23 @@ REQUEST_TIMEOUT_INTERACTIVE = 10
 COMICVINE_REQUEST_TIMEOUT = 20
 
 _interactive_request = contextvars.ContextVar("_interactive_request", default=False)
+_cached_provider_reads = contextvars.ContextVar("_cached_provider_reads", default=False)
+
+
+@contextmanager
+def cached_provider_reads(*, enabled=True):
+    """Allow provider cache hits while preventing network I/O during stored detail reads."""
+    token = _cached_provider_reads.set(enabled or _cached_provider_reads.get())
+    try:
+        yield
+    finally:
+        _cached_provider_reads.reset(token)
+
+
+def require_live_provider(provider):
+    """Stop a cache-only detail read before provider authentication or transport."""
+    if _cached_provider_reads.get():
+        raise ProviderCacheMissError(provider)
 
 
 def request_timeout(default=None):
@@ -148,6 +172,7 @@ def _audiobookshelf_book(media_id):
     image = item.image if item and item.image else settings.IMG_NONE
     runtime_minutes = item.runtime_minutes if item else None
     authors = item.authors if item else []
+    narrators = item.narrators if item else []
     isbn = item.isbn if item else []
     genres = item.genres if item else []
     publishers = item.publishers if item else ""
@@ -170,6 +195,7 @@ def _audiobookshelf_book(media_id):
         "related": {},
         "details": {
             "author": authors,
+            "narrator": narrators,
             "isbn": isbn,
             "publisher": publishers,
             "publish_date": publish_date,
@@ -455,6 +481,11 @@ session.mount(
     _build_host_limiter_adapter(per_second=3),
 )
 session.mount(
+    "https://api.vndb.org/kana",
+    # VNDB allows 200 requests per five minutes.
+    _build_host_limiter_adapter(per_minute=40),
+)
+session.mount(
     "https://api4.thetvdb.com",
     _build_host_limiter_adapter(per_second=2),
 )
@@ -487,6 +518,10 @@ session.mount(
     "https://api.tvmaze.com",
     _build_host_limiter_adapter(per_second=2),
 )
+session.mount(
+    "https://www.rottentomatoes.com",
+    _build_host_limiter_adapter(per_second=1),
+)
 
 
 @request_timing.timed_provider_call
@@ -506,6 +541,7 @@ def resilient_request(method, url, **kwargs):
     provider response without api_request()'s retry/cooldown handling
     (e.g. Trakt device-code polling, HowLongToBeat scraping).
     """
+    require_live_provider("catalog")
     request_func = {
         "GET": session.get,
         "POST": session.post,
@@ -605,6 +641,19 @@ class ProviderAPIError(Exception):
             message += f": {details}"
         message += ". Check the logs for more details."
         super().__init__(message)
+
+
+class ProviderCacheMissError(ProviderAPIError):
+    """A stored detail read reached an uncached provider value without sending a request."""
+
+    response = None
+    status_code = None
+
+    def __init__(self, provider):
+        """Identify the missing cache entry without reporting a provider outage."""
+        self.provider = provider
+        self.provider_label = Sources(provider).label if provider in Sources.values else provider.title()
+        Exception.__init__(self, "No cached provider response.")
 
 
 class ProviderNotConfiguredError(ProviderAPIError):
@@ -787,11 +836,13 @@ def api_request(
         params: Query params for GET, JSON body for POST
         data: Raw data for POST/PUT/PATCH (e.g. form-encoded body)
         headers: Request headers
-        response_format: "json" (default) or "xml" for XML parsing
+        response_format: "json" (default), "xml" for XML parsing or "text" for
+            raw HTML
 
     Returns:
-        Parsed JSON dict or ElementTree for XML
+        Parsed JSON dict, ElementTree for XML or str for text
     """
+    require_live_provider(provider)
     if cache.get(_rate_limit_cooldown_key(provider, headers)):
         logger.warning("%s request skipped: provider is in rate-limit cooldown", provider)
         raise ProviderAPIError(
@@ -841,6 +892,8 @@ def api_request(
 
         if response_format == "xml":
             return ElementTree.fromstring(response.text)
+        if response_format == "text":
+            return response.text
         return response.json()
 
     except requests.exceptions.HTTPError as error:
@@ -852,7 +905,7 @@ def api_request(
         max_retries = (
             RATE_LIMIT_MAX_RETRIES_INTERACTIVE if interactive else RATE_LIMIT_MAX_RETRIES
         )
-        if status_code == requests.codes.too_many_requests:
+        if status_code in RATE_LIMIT_STATUS_CODES:
             max_wait = (
                 RATE_LIMIT_MAX_WAIT_SECONDS_INTERACTIVE
                 if interactive
@@ -999,7 +1052,8 @@ def _podcast_show_metadata(show):
                 "author": show.author,
                 "description": show.description,
                 "language": show.language,
-                "rss_feed_url": show.rss_feed_url,
+                # No rss_feed_url: shows are a shared catalog and an imported
+                # feed URL can carry the importing user's private token.
                 "website_url": show.website_url,
                 "show_website_url": show.website_url,
             },
@@ -1177,6 +1231,7 @@ def _resolve_video_metadata(media_id, source):
     return metadata
 
 
+@successful_provider_response()
 def get_media_metadata(
     media_type,
     media_id,
@@ -1233,6 +1288,14 @@ def get_media_metadata(
         if media_type == "tv_with_seasons":
             media_type = MediaTypes.TV.value
         return _ensure_title_fields(manual.metadata(media_id, media_type))
+
+    if _cached_provider_reads.get():
+        catalog_type = "tv" if media_type == "tv_with_seasons" else media_type
+        if (
+            catalog_type in {"movie", "tv", "season", "episode", "anime"}
+            and source not in config.get_sources(catalog_type)
+        ):
+            raise ProviderCacheMissError(source)
 
     def tmdb_season_metadata():
         """Return TMDB season metadata or raise a not-found error."""
@@ -1337,7 +1400,11 @@ def get_media_metadata(
             )
         ),
         MediaTypes.MOVIE.value: lambda: tmdb.movie(media_id, language),
-        MediaTypes.GAME.value: lambda: igdb.game(media_id),
+        MediaTypes.GAME.value: lambda: (
+            vndb.game(media_id)
+            if source == Sources.VNDB.value
+            else igdb.game(media_id)
+        ),
         MediaTypes.BOOK.value: lambda: (
             hardcover.book(media_id, edition_id=edition_id, user=user)
             if source == Sources.HARDCOVER.value
@@ -1401,39 +1468,37 @@ def _normalize_source_value(source):
     return str(source) if source is not None else None
 
 
-def _resolve_search_source(media_type, source=None):
-    """Return the effective search provider for a media type."""
-    resolved = _normalize_source_value(source)
-    if resolved:
-        if (
-            resolved == Sources.TVDB.value
-            and not tvdb.enabled()
-        ) or (
-            resolved == Sources.GOOGLEBOOKS.value
-            and not googlebooks.enabled()
-        ):
-            resolved = None
-        else:
-            return resolved
+def _source_can_search(provider, user=None):
+    """Return whether a provider has the credentials a search needs."""
+    if credentials.get_spec(provider) is None:
+        return True
+    return credentials.is_configured(provider, user)
 
-    default_source = config.get_default_source_name(media_type)
-    default_value = _normalize_source_value(default_source)
-    if default_value not in {Sources.TVDB.value, Sources.GOOGLEBOOKS.value} or (
-        default_value == Sources.TVDB.value
-        and tvdb.enabled()
-    ) or (
-        default_value == Sources.GOOGLEBOOKS.value
-        and googlebooks.enabled()
-    ):
+
+def _resolve_search_source(media_type, source=None, user=None):
+    """Return the effective search provider for a media type.
+
+    A provider without usable credentials is skipped whether it was requested
+    or is the media type's default, so a search falls back to one that can
+    answer instead of failing (#1856).
+    """
+    resolved = _normalize_source_value(source)
+    if resolved and _source_can_search(resolved, user):
+        return resolved
+
+    default_value = _normalize_source_value(
+        config.get_default_source_name(media_type)
+    )
+    if _source_can_search(default_value, user):
         return default_value
 
     for candidate in config.get_sources(media_type) or []:
         candidate_value = _normalize_source_value(candidate)
-        if candidate_value == Sources.TVDB.value and not tvdb.enabled():
-            continue
-        if candidate_value == Sources.GOOGLEBOOKS.value and not googlebooks.enabled():
-            continue
-        if candidate_value:
+        if (
+            candidate_value
+            and candidate_value not in config.NEVER_STAND_IN_SOURCES
+            and _source_can_search(candidate_value, user)
+        ):
             return candidate_value
 
     return default_value
@@ -1693,7 +1758,7 @@ def _lookup_by_numeric_id(media_type, query, source, user=None):
             return metadata if mangabaka.is_searchable(metadata) else None
         return mal.manga(n)
     if media_type == MediaTypes.GAME.value:
-        return igdb.game(n)
+        return None if source == Sources.VNDB.value else igdb.game(n)
     if media_type == MediaTypes.BOOK.value and source == Sources.HARDCOVER.value:
         return hardcover.book(n, user=user)
     if media_type == MediaTypes.COMIC.value:
@@ -1715,7 +1780,7 @@ def search_by_id(media_type, query, source=None, user=None):
     from app import helpers
 
     query = query.strip()
-    source = _resolve_search_source(media_type, source)
+    source = _resolve_search_source(media_type, source, user)
     metadata = None
 
     try:
@@ -1730,6 +1795,8 @@ def search_by_id(media_type, query, source=None, user=None):
             ):
                 return None
             metadata = _lookup_by_numeric_id(media_type, query, source, user=user)
+        elif source == Sources.VNDB.value and vndb.ID_RE.match(query):
+            metadata = vndb.game(query)
         elif _OL_ID_RE.match(query) and media_type == MediaTypes.BOOK.value:
             metadata = openlibrary.book(query)
         elif _UUID_RE.match(query) and media_type == MediaTypes.MUSIC.value:
@@ -1812,7 +1879,7 @@ def search(
             user=user,
         )
 
-    source = _resolve_search_source(media_type, source)
+    source = _resolve_search_source(media_type, source, user)
 
     if media_type in _SERIES_BARCODE_TYPES:
         isbn = _normalize_isbn_candidate(query)
@@ -1867,7 +1934,11 @@ def search(
             if source == Sources.TMDB.value
             else tvdb.search(MediaTypes.TV.value, query, page, language)
         ),
-        MediaTypes.GAME.value: lambda: igdb.search(query, page, user=user),
+        MediaTypes.GAME.value: lambda: (
+            vndb.search(query, page)
+            if source == Sources.VNDB.value
+            else igdb.search(query, page, user=user)
+        ),
         MediaTypes.BOOK.value: lambda: (
             openlibrary.search(query, page)
             if source == Sources.OPENLIBRARY.value

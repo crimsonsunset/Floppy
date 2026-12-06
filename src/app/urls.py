@@ -5,6 +5,8 @@ from app import (
     converters,
     cover_views,
     episode_order_views,
+    floppy_identity_views,
+    history_views,
     media_details_views,
     progress_views,
     views,
@@ -16,7 +18,10 @@ register_converter(converters.SourceChecker, "source")
 
 
 urlpatterns = [
+    path("floppy/<str:kind>/<uuid:public_id>/", floppy_identity_views.detail, name="floppy_identity_detail"),
+    path("floppy/<str:kind>/<uuid:public_id>/action/", floppy_identity_views.action, name="floppy_identity_action"),
     path("youtube-player", media_details_views.youtube_player, name="youtube_player"),
+    path("progress/", progress_views.progress_page, name="progress"),
     path("progress/cancel-rewatch/", progress_views.cancel_progress_rewatch, name="cancel_progress_rewatch"),
     path(
         "tv/<int:tv_id>/episode-ordering/",
@@ -82,6 +87,11 @@ urlpatterns = [
         name="search_suggestions",
     ),
     path(
+        "search/results",
+        views.search_results_json,
+        name="search_results_json",
+    ),
+    path(
         "details/music/artist/<int:artist_id>/<slug:artist_slug>/",
         views.music_artist_details,
         name="music_artist_details",
@@ -108,23 +118,23 @@ urlpatterns = [
     ),
     path(
         "details/<source:source>/tv/<str:media_id>/<str:title>/season/<int:season_number>/episode/<int:episode_number>",
-        views.episode_details,
+        floppy_identity_views.legacy_episode_detail,
         name="episode_details",
     ),
     path(
         "details/<source:source>/anime/<str:media_id>/<str:title>/season/<int:season_number>/episode/<int:episode_number>",
-        views.episode_details,
+        floppy_identity_views.legacy_episode_detail,
         kwargs={"parent_media_type": "anime"},
         name="anime_episode_details",
     ),
     path(
         "details/<source:source>/tv/<str:media_id>/<str:title>/season/<int:season_number>",
-        views.season_details,
+        floppy_identity_views.legacy_season_detail,
         name="season_details",
     ),
     path(
         "details/<source:source>/anime/<str:media_id>/<str:title>/season/<int:season_number>",
-        views.season_details,
+        floppy_identity_views.legacy_season_detail,
         kwargs={"parent_media_type": "anime"},
         name="anime_season_details",
     ),
@@ -135,8 +145,13 @@ urlpatterns = [
     ),
     path(
         "details/<source:source>/<media_type:media_type>/<path:media_id>/<str:title>",
-        views.media_details,
+        floppy_identity_views.legacy_media_detail,
         name="media_details",
+    ),
+    path(
+        "podcast/show-tracker/<int:tracker_id>/update-score/",
+        views.update_podcast_show_score,
+        name="update_podcast_show_score",
     ),
     path(
         "update-score/<media_type:media_type>/<int:instance_id>",
@@ -277,7 +292,7 @@ urlpatterns = [
     ),
     path(
         "media/history/<str:media_type>/<int:history_id>/delete/",
-        views.delete_history_record,
+        history_views.delete_history_record,
         name="delete_history_record",
     ),
     path("create", views.create_entry, name="create_entry"),
@@ -298,6 +313,11 @@ urlpatterns = [
         "statistics/compare-mode",
         views.update_statistics_compare_mode,
         name="update_statistics_compare_mode",
+    ),
+    path(
+        "statistics/media-types",
+        views.update_statistics_media_types,
+        name="update_statistics_media_types",
     ),
     path(
         "statistics/select-featured-person",
@@ -352,6 +372,16 @@ urlpatterns = [
         name="trakt_series_graph_fragment",
     ),
     path(
+        "api/rt-extras/<source:source>/<media_type:media_type>/<str:media_id>/",
+        views.rt_extras,
+        name="rt_extras",
+    ),
+    path(
+        "api/rt-extras/<source:source>/<media_type:media_type>/<str:media_id>/<int:season_number>/",
+        views.rt_extras,
+        name="rt_extras",
+    ),
+    path(
         "api/active-playback/",
         views.active_playback_fragment,
         name="active_playback_fragment",
@@ -365,6 +395,16 @@ urlpatterns = [
         "music/artist/<int:artist_id>/covers/",
         views.prefetch_artist_covers,
         name="prefetch_artist_covers",
+    ),
+    path(
+        "music/artist/<int:artist_id>/albums/",
+        views.artist_discography_more,
+        name="artist_discography_more",
+    ),
+    path(
+        "music/repair/<str:kind>/<int:object_id>/",
+        views.music_repair_status,
+        name="music_repair_status",
     ),
     path(
         "music/artist/<int:artist_id>/relation-images/",
@@ -422,6 +462,11 @@ urlpatterns = [
         "music/artist/delete/",
         views.artist_delete,
         name="artist_delete",
+    ),
+    path(
+        "music/album/<int:album_id>/track-rows/",
+        views.music_album_track_rows,
+        name="music_album_track_rows",
     ),
     path(
         "music/album/<int:album_id>/track_modal/",
@@ -499,6 +544,26 @@ urlpatterns = [
         "podcast/show/<int:show_id>/episodes/",
         views.podcast_episodes_api,
         name="podcast_episodes_api",
+    ),
+    path(
+        "podcast/show/<int:show_id>/episodes/manage/",
+        views.podcast_episodes_manage,
+        name="podcast_episodes_manage",
+    ),
+    path(
+        "podcast/show/<int:show_id>/episodes/add/",
+        views.podcast_episode_add,
+        name="podcast_episode_add",
+    ),
+    path(
+        "podcast/episode/<int:episode_id>/edit/",
+        views.podcast_episode_edit,
+        name="podcast_episode_edit",
+    ),
+    path(
+        "podcast/episode/<int:episode_id>/delete/",
+        views.podcast_episode_delete,
+        name="podcast_episode_delete",
     ),
     path(
         "podcast/show/<int:show_id>/mark-all-played/",
@@ -586,6 +651,16 @@ urlpatterns = [
         "bulk/status",
         views.bulk_status_update,
         name="bulk_status_update",
+    ),
+    path(
+        "bulk/plays",
+        views.bulk_show_plays_start,
+        name="bulk_show_plays_start",
+    ),
+    path(
+        "bulk/plays/<str:operation_id>",
+        views.bulk_show_plays_status,
+        name="bulk_show_plays_status",
     ),
     path(
         "bulk/collection",

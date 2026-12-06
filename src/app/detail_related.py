@@ -13,7 +13,14 @@ logger = logging.getLogger(__name__)
 
 
 def enrich_detail_seasons(
-    media_metadata, *, media_id, source, user, detail_item, render_secondary_only
+    media_metadata,
+    *,
+    media_id,
+    source,
+    user,
+    detail_item,
+    render_secondary_only,
+    language=None,
 ):
     """Enrich season metadata in place; defer provider card fetches to the fragment."""
     details = media_metadata.get("details")
@@ -38,9 +45,8 @@ def enrich_detail_seasons(
                 media_id,
                 source,
                 [0],
-                language=metadata_resolution.metadata_language_default(
-                    user, detail_item
-                ),
+                language=language
+                or metadata_resolution.metadata_language_default(user, detail_item),
             )
             if isinstance(specials_metadata, dict) and specials_metadata.get(
                 "season/0"
@@ -76,9 +82,8 @@ def enrich_detail_seasons(
                     media_id,
                     source,
                     season_numbers,
-                    language=metadata_resolution.metadata_language_default(
-                        user, detail_item
-                    ),
+                    language=language
+                    or metadata_resolution.metadata_language_default(user, detail_item),
                 )
             except services.ProviderAPIError:
                 grouped_season_metadata = None
@@ -152,8 +157,19 @@ def drop_recommendations_if_hidden(request, metadata):
         }
 
 
-def enrich_detail_related_cards(request, media_metadata, *, media_type, tracking_user):
-    """Attach tracking and season labels using the owner selected by the view."""
+def enrich_detail_related_cards(
+    request,
+    media_metadata,
+    *,
+    media_type,
+    tracking_user,
+    preloaded_seasons=None,
+):
+    """Attach tracking and season labels using the owner selected by the view.
+
+    ``preloaded_seasons`` are the viewer's season rows the page already loaded
+    with their episodes; the season cards reuse them.
+    """
     for section_name, related_items in media_metadata["related"].items():
         if related_items:
             enriched_related_items = helpers.enrich_items_with_user_data(
@@ -161,6 +177,9 @@ def enrich_detail_related_cards(request, media_metadata, *, media_type, tracking
                 related_items,
                 section_name=section_name,
                 user=tracking_user,
+                preloaded_seasons=(
+                    preloaded_seasons if section_name == "seasons" else None
+                ),
                 library_media_type=(
                     MediaTypes.ANIME.value
                     if media_type == MediaTypes.ANIME.value
